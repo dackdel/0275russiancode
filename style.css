@@ -167,6 +167,15 @@ body.shader-on .shader-bg {
   display: block;
 }
 
+/* The rain moves behind these every frame, so their blur would be redone every
+   frame too. That halves the frame rate in Firefox-based browsers. */
+body.shader-on .dark-mode-toggle,
+body.shader-on .shader-toggle,
+body.shader-on .clock-center-blur {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
 /* Rain Shader Toggle Button (leaf) — only available in dark mode */
 .shader-toggle {
   position: fixed;

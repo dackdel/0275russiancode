@@ -1,18 +1,41 @@
 // =========================
 //  RAIN SHADER BACKGROUND
-//  WebGL2 ping-pong port of the Shadertoy falling-rain simulation.
-//  Buffer pass simulates particles (R = intensity, GB = direction, A = trail),
-//  display pass colorizes the buffer to the screen.
+//  WebGL2 port of the Shadertoy falling-rain simulation. Needs no extensions.
+//
+//  Every pixel is a cell holding at most one particle. A particle has an
+//  intensity R, a direction GB and leaves a trail A. One frame is:
+//    1. "move" draw:   every cell except those a particle is entering
+//    2. "arrive" draw: only the cells a particle is entering (depth-tested, so
+//                      the costly wind noise runs there and nowhere else)
+//    3. display pass:  colorizes the result to the screen
+//
+//  State is 12 bytes per cell, packed without losing a bit:
+//    particles  RG32UI  x = R bits | dir << 30
+//                       y = A bits | (dir >> 2) << 30 | flag << 31
+//                       (R and A are below 1, so their top two bits are free)
+//    direction  R32UI   smaller component of the unit vector GB, plus a small
+//                       correction for rebuilding the larger one
+//
+//  The simulation is chaotic: a change in the last bit of any float grows into
+//  different rain. Harmless-looking edits to the GLSL math can do that.
 // =========================
 
 (function () {
   "use strict";
 
-  const VERT_SRC = `#version 300 es
+  // Fullscreen triangle at a fixed clip-space depth.
+  const vertSrc = (z) => `#version 300 es
 void main() {
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+  gl_Position = vec4(p * 2.0 - 1.0, ${z}, 1.0);
 }`;
+
+  const HEAD_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp usampler2D;
+`;
 
   // Shared helpers (Shadertoy "Common" tab) — must precede their use in GLSL.
   const COMMON_SRC = `
@@ -43,136 +66,257 @@ float worley(vec2 n, float s)
     return dist;
 }`;
 
-  const SIM_SRC = `#version 300 es
-precision highp float;
-precision highp int;
-
-uniform sampler2D iChannel0;
+  // Directions are coded 0..7 in this order:
+  //   5 6 7
+  //   3 . 4
+  //   0 1 2
+  const SIM_SRC = `${HEAD_SRC}
+uniform usampler2D uParticles;
+uniform usampler2D uDirection;
 uniform vec2 iResolution;
 uniform float iTime;
 uniform float iTimeDelta;
 uniform int iFrame;
 
-out vec4 fragColor;
+layout(location=0) out uvec2 outParticles;
+layout(location=1) out uint outDirection;
 ${COMMON_SRC}
 
 const float GRAVITY = 10.0;
 const vec2 GRAVITY_DIRS[3] = vec2[3](vec2(-1.0,-1.0), vec2(0.0,-1.0), vec2(1.0,-1.0));
-const vec2 OFFSETS[8] = vec2[8](vec2(-1.0,-1.0),  vec2(0.0,-1.0), vec2(1.0,-1.0),
-                                vec2(-1.0,0.0),                   vec2(1.0,0.0),
-                                vec2(-1.0,1.0),   vec2(0.0,1.0),  vec2(1.0,1.0));
 const float DECAY = 0.00015;
 const float TRAIL_FADE = 0.996;
 const float WIND_MIN = 0.3;
 const float WIND_MAX = 1.0;
 const float WIND_CHANGE = 1.0;
 
-void main()
+const uint VALUE_BITS = 0x3fffffffu;
+
+uint cellDir(uvec2 s) { return ((s.y>>28)&4u)|(s.x>>30); }
+uint dirCode(vec2 d) { int k = int(d.x)+1+3*(int(d.y)+1); return uint(k>4 ? k-1 : k); }
+
+// Offset for a one-bit direction mask; (0,0) for an empty mask.
+vec2 maskDir(uint b)
 {
-    vec2 fragCoord = gl_FragCoord.xy;
-    vec2 uv = fragCoord/iResolution.xy;
-    vec4 currColor = texture(iChannel0, uv);
-    fragColor = currColor;
-    bool cannotMove = false;
-    vec2 off = OFFSETS[iFrame % 8];
-    if (currColor.r > 0.0)
+    return vec2(float((b&0x94u)!=0u)-float((b&0x29u)!=0u), float((b&0xE0u)!=0u)-float((b&0x07u)!=0u));
+}
+
+// ----- Direction packing -----
+// Larger component of a unit vector from the bits of the smaller, within 3 ulp.
+float major(uint minorBits) { float m = uintBitsToFloat(minorBits); return sqrt(1.0-m*m); }
+
+uint packDir(vec2 gb, vec2 d, out uint flag)
+{
+    vec2 g = abs(gb);
+    bool xMinor = g.x <= g.y;
+    float mn = xMinor ? gb.x : gb.y;
+    float mj = xMinor ? g.y : g.x;
+    uint b = floatBitsToUint(mn);
+    uint mb = b&0x7fffffffu;
+    flag = 0u;
+    int ulps = clamp(floatBitsToInt(mj)-floatBitsToInt(major(mb)), -4, 3)+4;
+    if (d.x != 0.0 && d.y != 0.0)
     {
-        vec2 dir = round(currColor.gb);
-        bool hasCompetition = false;
-        for(int i=0; i<8; i++)
-        {
-            if (OFFSETS[i] != -dir)
-            {
-                vec4 neighborSamp = texture(iChannel0, (fragCoord+dir+OFFSETS[i])/iResolution.xy);
-                if (neighborSamp.r > 0.0 && OFFSETS[i] == -round(neighborSamp.gb))
-                {
-                    hasCompetition = true;
-                }
-            }
-        }
-        if (!hasCompetition || dir == off)
-        {
-            vec4 targetSamp = texture(iChannel0, (fragCoord+dir)/iResolution.xy);
-            if (targetSamp.r <= 0.0)
-            {
-                fragColor.rgb = vec3(0.0);
-            }
-            else
-            {
-                cannotMove = true;
-            }
-        }
+        // Diagonal: the signs are known and the smaller part is in [0.5, 0.71].
+        // Stuck particles carry an unnormalized (+-1,-1), marked by the flag.
+        if (g.x == 1.0 && g.y == 1.0) { flag = 1u; return 0u; }
+        return (mb&0x7fffffu)|(uint(ulps)<<23)|(xMinor ? 1u<<26 : 0u);
+    }
+    uint e = mb>>23;
+    // Smaller part >= 2^-30: its exponent and the correction share 8 bits.
+    if (e >= 97u) { flag = 1u; return (b&0x807fffffu)|(((e-97u)*8u+uint(ulps))<<23); }
+    // Below that the larger part is exactly +-1.
+    return b;
+}
+
+vec2 unpackDir(uint z, uint flag, vec2 d)
+{
+    if (d.x != 0.0 && d.y != 0.0)
+    {
+        if (flag != 0u) return d;
+        uint mb = (z&0x7fffffu)|(126u<<23);
+        float M = intBitsToFloat(floatBitsToInt(major(mb))+int((z>>23)&7u)-4);
+        float m = uintBitsToFloat(mb);
+        return (z&(1u<<26)) != 0u ? vec2(d.x*m, d.y*M) : vec2(d.x*M, d.y*m);
+    }
+    uint b = z;
+    int ulps = 0;
+    if (flag != 0u)
+    {
+        uint c = (z>>23)&0xffu;
+        b = (z&0x807fffffu)|((c>>3)+97u)<<23;
+        ulps = int(c&7u)-4;
+    }
+    float M = intBitsToFloat(floatBitsToInt(major(b&0x7fffffffu))+ulps);
+    float m = uintBitsToFloat(b);
+    return d.x == 0.0 ? vec2(m, d.y*M) : vec2(d.x*M, m);
+}
+
+// ----- Collisions -----
+uint heading(uvec2 s, uint k) { return ((s.x&VALUE_BITS)!=0u && cellDir(s)==k) ? 1u<<k : 0u; }
+#define NEIGHBOR(X,Y,K) heading(textureOffset(uParticles, uv, ivec2(X,Y)).xy, K)
+
+// One-bit mask of the direction from which a particle may enter the cell at uv,
+// or 0. If several compete, only this frame's direction is let in.
+uint winner(vec2 uv)
+{
+    uint S = NEIGHBOR(-1,-1,7u)|NEIGHBOR(0,-1,6u)|NEIGHBOR(1,-1,5u)|NEIGHBOR(-1,0,4u)|NEIGHBOR(1,0,3u)|NEIGHBOR(-1,1,2u)|NEIGHBOR(0,1,1u)|NEIGHBOR(1,1,0u);
+    return (S&(S-1u)) == 0u ? S : (S&(1u<<uint(iFrame%8)));
+}
+
+// Gravity, decay and trail fade, then store the cell.
+void finish(vec2 fragCoord, float r, float a, vec2 gb, bool stuck)
+{
+    if (stuck && fragCoord.y > 2.0)
+    {
+        gb = GRAVITY_DIRS[(int(fragCoord.x*4.0)+iFrame) % 3];
     }
     else
     {
-        int numSources = 0;
-        vec4 sourceSamp = vec4(0.0);
-        bool offValid = false;
-        for(int i=0; i<8; i++)
-        {
-            vec2 neighborOff = OFFSETS[i];
-            vec4 neighborSamp = texture(iChannel0, (fragCoord+neighborOff)/iResolution.xy);
-            if (neighborSamp.r > 0.0 && neighborOff == -round(neighborSamp.gb))
-            {
-                numSources++;
-                sourceSamp = neighborSamp;
-                if (neighborOff == -off)
-                {
-                    offValid = true;
-                }
-            }
-        }
-        if (numSources > 1)
-        {
-            if (offValid)
-            {
-                sourceSamp = texture(iChannel0, (fragCoord-off)/iResolution.xy);
-            }
-            else
-            {
-                sourceSamp = vec4(0.0);
-            }
-        }
-        if (sourceSamp.r > 0.0)
-        {
-            fragColor.rgb = sourceSamp.rgb;
-            float noise = (1.0-worley(fragCoord*0.25+vec2(40.42*iTime,-20.0*iTime), 64.0)+0.15);
-            noise = 10.0*worley(fragCoord*0.1+vec2(923.324-2.2*iTime,10.234+10.42*iTime), 8.0-noise*0.08);
-            fragColor.gb += mix(WIND_MIN, WIND_MAX, 0.5*sin(iTime*WIND_CHANGE)+0.5)*vec2(2.0*(worley(fragCoord*0.02*(1.0+0.2*noise)+vec2(90.1921,403.32), 4.0+noise*0.02)-0.25), 2.0*(worley(fragCoord*0.02+vec2(90.1921,4.2182), 4.0+0.02*noise)-0.5));
-        }
+        gb = normalize(mix(gb, vec2(0.0, -1.0), GRAVITY*iTimeDelta));
+    }
+    if (gb == vec2(0.0))
+    {
+        gb = vec2(0.0, -1.0);
     }
 
-    if (fragCoord.y > iResolution.y-1.0)
+    r = max(0.0, r-DECAY);
+    a = max(a*TRAIL_FADE, r);
+
+    if (r > 0.0)
+    {
+        vec2 d = round(gb);
+        uint flag;
+        uint c = dirCode(d);
+        outDirection = packDir(gb, d, flag);
+        outParticles = uvec2(floatBitsToUint(r)|c<<30, floatBitsToUint(a)|(c&4u)<<28|flag<<31);
+    }
+    else
+    {
+        outDirection = 0u;
+        outParticles = uvec2(0u, floatBitsToUint(a));
+    }
+}
+`;
+
+  // Draw 1: everything except cells that receive a particle.
+  const MOVE_SRC = `${SIM_SRC}
+void main()
+{
+    vec2 fragCoord = gl_FragCoord.xy;
+    ivec2 P = ivec2(fragCoord);
+    uvec2 cell = texelFetch(uParticles, P, 0).xy;
+    float r = uintBitsToFloat(cell.x&VALUE_BITS);
+    float a = uintBitsToFloat(cell.y&VALUE_BITS);
+
+    // One lookup serves both cases: an empty cell asks who may enter it, an
+    // occupied cell asks who may enter the cell it is heading for.
+    uint me = r > 0.0 ? 1u<<cellDir(cell) : 0u;
+    vec2 d = maskDir(me);
+    vec2 uv = (fragCoord+d)/iResolution;
+    uint W = winner(uv);
+
+    bool top = fragCoord.y > iResolution.y-1.0;
+    if (me == 0u && W != 0u && !top) discard; // left to the arrive draw
+
+    vec2 gb = vec2(0.0, -1.0);
+    bool stuck = false;
+    if (me != 0u)
+    {
+        if (W == me)
+        {
+            if ((texture(uParticles, uv).x&VALUE_BITS) == 0u) r = 0.0; // moved on
+            else stuck = true;
+        }
+        if (r > 0.0 && !(stuck && fragCoord.y > 2.0)) gb = unpackDir(texelFetch(uDirection, P, 0).x, cell.y>>31, d);
+    }
+
+    // New rain spawns along the top row.
+    if (top)
     {
         float time = fract(iTime*42.0);
         float val = randFloat(time+fragCoord.x*0.00837+fragCoord.y*0.0004232);
         float wave = 0.5*sin(iTime*0.5)+0.5;
         val = clamp((pow(val, 2.0)-(0.4+0.5*wave))*(2.0-wave), 0.0, 1.0)*val;
-        fragColor.r = val;
-        fragColor.gb = vec2(0.0, -1.0);
+        r = val;
+        gb = vec2(0.0, -1.0);
     }
 
-    if (cannotMove && fragCoord.y > 2.0)
-    {
-        fragColor.gb = GRAVITY_DIRS[(int(fragCoord.x*4.0)+iFrame) % 3];
-    }
-    else
-    {
-        fragColor.gb = normalize(mix(fragColor.gb, vec2(0.0, -1.0), GRAVITY*iTimeDelta));
-    }
-    if (fragColor.gb == vec2(0.0))
-    {
-        fragColor.gb = vec2(0.0, -1.0);
-    }
-
-    fragColor.r = max(0.0, fragColor.r-DECAY);
-    fragColor.a = max((fragColor.a * TRAIL_FADE), fragColor.r);
+    finish(fragCoord, r, a, gb, stuck);
 }`;
 
-  const DISPLAY_SRC = `#version 300 es
-precision highp float;
+  // worley() with its hashes read from table i instead of computed. Keep the
+  // length() / if (d < dist) form: min() or sqrt(min()) changes the last bit.
+  const tableWorley = (i) => `
+uniform usampler2D uHash${i};
+uniform ivec2 uHashBase${i};
+float worley${i}(vec2 n, float s)
+{
+    float dist = 2.0;
+    vec2 f = fract(n/s);
+    ivec2 c = (ivec2(floor(n/s))-uHashBase${i})*3+1;
+    for(int x=-1;x<=1;x++)
+    {
+        for(int y=-1;y<=1;y++)
+        {
+            float d = length(uintBitsToFloat(texelFetch(uHash${i}, c+ivec2(x,y), 0).xy)+(vec2(x,y)-f));
+            if (d < dist)
+            {
+                dist = d;
+            }
+        }
+    }
+    return dist;
+}`;
+  const directWorley = (i) => `\n#define worley${i} worley`;
 
-uniform sampler2D iChannel0;
+  // Draw 2: cells that receive a particle, which is where wind is applied.
+  const arriveSrc = (worleySrc) => `${SIM_SRC}${[0, 1, 2, 3].map(worleySrc).join("")}
+void main()
+{
+    vec2 fragCoord = gl_FragCoord.xy;
+    ivec2 P = ivec2(fragCoord);
+    vec2 d = maskDir(winner(fragCoord/iResolution));
+    ivec2 Q = clamp(P-ivec2(d), ivec2(0), ivec2(iResolution)-1);
+    uvec2 source = texelFetch(uParticles, Q, 0).xy;
+    float r = uintBitsToFloat(source.x&VALUE_BITS);
+    float a = uintBitsToFloat(texelFetch(uParticles, P, 0).y&VALUE_BITS);
+    vec2 gb = unpackDir(texelFetch(uDirection, Q, 0).x, source.y>>31, d);
+
+    float noise = (1.0-worley0(fragCoord*0.25+vec2(40.42*iTime,-20.0*iTime), 64.0)+0.15);
+    noise = 10.0*worley1(fragCoord*0.1+vec2(923.324-2.2*iTime,10.234+10.42*iTime), 8.0-noise*0.08);
+    gb += mix(WIND_MIN, WIND_MAX, 0.5*sin(iTime*WIND_CHANGE)+0.5)*vec2(2.0*(worley2(fragCoord*0.02*(1.0+0.2*noise)+vec2(90.1921,403.32), 4.0+noise*0.02)-0.25), 2.0*(worley3(fragCoord*0.02+vec2(90.1921,4.2182), 4.0+0.02*noise)-0.5));
+
+    finish(fragCoord, r, a, gb, false);
+}`;
+
+  // Fills a hash table: the hash of cell c+(x,y) goes to texel 3*(c-base)+(x,y)+1.
+  // Each cell is stored once per loop offset, using the same loop as worley(),
+  // because compilers fold (x,y) into the hash and round each case differently.
+  const HASH_SRC = `${HEAD_SRC}${COMMON_SRC}
+uniform ivec2 uBase;
+uniform float uOne; // always 1, but keeps the compiler from simplifying n/uOne
+out uvec2 outHash;
+void main()
+{
+    ivec2 g = ivec2(gl_FragCoord.xy);
+    ivec2 e = g%3-1;
+    vec2 n = vec2(g/3+uBase)+0.5;
+    vec2 v = vec2(0.0);
+    for(int x=-1;x<=1;x++)
+    {
+        for(int y=-1;y<=1;y++)
+        {
+            vec2 p = floor(n/uOne)+vec2(x,y);
+            vec2 r = randVec2(p);
+            if (e == ivec2(x,y)) v = r;
+        }
+    }
+    outHash = floatBitsToUint(v);
+}`;
+
+  const DISPLAY_SRC = `${HEAD_SRC}
+uniform usampler2D uParticles;
 uniform vec2 iResolution;
 uniform float iTime;
 
@@ -183,7 +327,8 @@ void main()
     vec2 fragCoord = gl_FragCoord.xy;
     vec2 uv = fragCoord/iResolution.xy;
 
-    vec4 buf = texture(iChannel0, uv);
+    // r = intensity, a = trail
+    vec4 buf = uintBitsToFloat(texture(uParticles, uv).xy&0x3fffffffu).xxxy;
 
     vec3 col = (0.8 + (0.2*buf.r+0.1)*cos(buf.a*8.0+iTime+uv.xyx+vec3(0.2,3.2,4)))*((0.2*buf.a)+(1.2*buf.r)+0.2);
 
@@ -193,11 +338,10 @@ void main()
   // ----- GL state -----
   let canvas = null;
   let gl = null;
-  let simProg = null;
-  let dispProg = null;
-  let textures = [];
-  let framebuffers = [];
-  let texFormat = null;
+  let programs = null;
+  let targets = null; // { w, h, states: [{ particles, direction, fbo } x2], depth }
+  let hashTables = [null, null, null, null]; // { tex, fbo, size, base }
+  let maxTableSize = 0;
   let readIdx = 0;
   let frame = 0;
   let startTime = 0;
@@ -219,8 +363,8 @@ void main()
     return sh;
   }
 
-  function buildProgram(fragSrc, uniformNames) {
-    const vs = compileShader(gl.VERTEX_SHADER, VERT_SRC);
+  function buildProgram(vertexSrc, fragSrc) {
+    const vs = compileShader(gl.VERTEX_SHADER, vertexSrc);
     const fs = compileShader(gl.FRAGMENT_SHADER, fragSrc);
     if (!vs || !fs) return null;
     const prog = gl.createProgram();
@@ -232,46 +376,164 @@ void main()
       return null;
     }
     const uniforms = {};
-    uniformNames.forEach((name) => {
+    const count = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < count; i++) {
+      const { name } = gl.getActiveUniform(prog, i);
       uniforms[name] = gl.getUniformLocation(prog, name);
-    });
+    }
     return { prog, uniforms };
+  }
+
+  function buildPrograms() {
+    programs = {
+      move: buildProgram(vertSrc("-1.0"), MOVE_SRC), // nearer than arrive
+      arrive: buildProgram(vertSrc("0.0"), arriveSrc(tableWorley)),
+      hash: buildProgram(vertSrc("0.0"), HASH_SRC),
+      display: buildProgram(vertSrc("0.0"), DISPLAY_SRC),
+    };
+    return Object.values(programs).every(Boolean);
+  }
+
+  function createTexture(w, h, internalFormat) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    // Simulation depends on exact texel reads of neighbors: NEAREST + CLAMP.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, w, h);
+    return tex;
+  }
+
+  function createFramebuffer(...attachments) {
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    attachments.forEach((tex, i) => {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, tex, 0);
+    });
+    gl.drawBuffers(attachments.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    return fbo;
+  }
+
+  function bindTexture(unit, tex) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+  }
+
+  function releaseHashTable(i) {
+    if (!hashTables[i]) return;
+    gl.deleteTexture(hashTables[i].tex);
+    gl.deleteFramebuffer(hashTables[i].fbo);
+    hashTables[i] = null;
   }
 
   function releaseTargets() {
     if (!gl) return;
-    textures.forEach((t) => gl.deleteTexture(t));
-    framebuffers.forEach((f) => gl.deleteFramebuffer(f));
-    textures = [];
-    framebuffers = [];
+    hashTables.forEach((_, i) => releaseHashTable(i));
+    if (!targets) return;
+    targets.states.forEach((s) => {
+      gl.deleteTexture(s.particles);
+      gl.deleteTexture(s.direction);
+      gl.deleteFramebuffer(s.fbo);
+    });
+    gl.deleteRenderbuffer(targets.depth);
+    targets = null;
   }
 
   function allocTargets(w, h) {
     releaseTargets();
 
-    for (let i = 0; i < 2; i++) {
-      const tex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      // Simulation depends on exact texel reads of neighbors: NEAREST + CLAMP.
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, texFormat.internal, w, h, 0, gl.RGBA, texFormat.type, null);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+    targets = { w, h, states: [], depth };
 
-      const fbo = gl.createFramebuffer();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    for (let i = 0; i < 2; i++) {
+      const particles = createTexture(w, h, gl.RG32UI);
+      const direction = createTexture(w, h, gl.R32UI);
+      const fbo = createFramebuffer(particles, direction);
+      targets.states.push({ particles, direction, fbo });
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
       if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        releaseTargets();
         return false;
       }
-      textures.push(tex);
-      framebuffers.push(fbo);
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     readIdx = 0;
     frame = 0;
+    return true;
+  }
+
+  // ----- Wind hash tables -----
+
+  // Range of noise cells each of the four worley calls can touch at time t, as
+  // [[x0, x1], [y0, y1]]. The numbers mirror the calls in arriveSrc; the scales
+  // are the extremes reachable given that worley() returns at most sqrt(2).
+  function hashWindows(w, h, t) {
+    const span = (lo, hi, s0, s1) => [
+      Math.floor(Math.min(lo / s0, lo / s1)) - 1,
+      Math.floor(Math.max(hi / s0, hi / s1)) + 1,
+    ];
+    const stretch = 1 + 0.2 * 14.1422;
+    return [
+      [
+        span(40.42 * t, w * 0.25 + 40.42 * t, 64, 64),
+        span(-20 * t, h * 0.25 - 20 * t, 64, 64),
+      ],
+      [
+        span(923.324 - 2.2 * t, w * 0.1 + 923.324 - 2.2 * t, 7.9079, 8.0213),
+        span(10.234 + 10.42 * t, h * 0.1 + 10.234 + 10.42 * t, 7.9079, 8.0213),
+      ],
+      [
+        span(90.1921, w * 0.02 * stretch + 90.1921, 4, 4.2829),
+        span(403.32, h * 0.02 * stretch + 403.32, 4, 4.2829),
+      ],
+      [
+        span(90.1921, w * 0.02 + 90.1921, 4, 4.2829),
+        span(4.2182, h * 0.02 + 4.2182, 4, 4.2829),
+      ],
+    ];
+  }
+
+  // The first two windows drift with time: which axes grow toward +.
+  const HASH_DRIFT = [[true, false], [false, true], [true, true], [true, true]];
+  const HASH_SLACK = 6; // spare cells, so drifting tables refill rarely
+
+  // Makes the tables cover time t. Returns false if one would be too large (the
+  // second window widens as t grows, reaching that after many hours).
+  function updateHashTables(w, h, t) {
+    const windows = hashWindows(w, h, t);
+    for (let i = 0; i < 4; i++) {
+      const range = windows[i];
+      const need = range.map(([lo, hi]) => hi - lo + 1);
+      let table = hashTables[i];
+      if (
+        table &&
+        range.every(([lo, hi], j) => lo >= table.base[j] && hi < table.base[j] + table.size[j])
+      ) {
+        continue;
+      }
+
+      if (!table || need[0] > table.size[0] || need[1] > table.size[1]) {
+        const size = need.map((n) => n + (i < 2 ? HASH_SLACK : 0));
+        if (Math.max(size[0], size[1]) * 3 > maxTableSize) return false;
+        releaseHashTable(i);
+        const tex = createTexture(size[0] * 3, size[1] * 3, gl.RG32UI);
+        table = hashTables[i] = { tex, fbo: createFramebuffer(tex), size, base: [0, 0] };
+      }
+
+      // Put the slack on the side the window is heading for.
+      table.base = range.map(([lo, hi], j) => (HASH_DRIFT[i][j] ? lo : hi - table.size[j] + 1));
+      gl.useProgram(programs.hash.prog);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, table.fbo);
+      gl.viewport(0, 0, table.size[0] * 3, table.size[1] * 3);
+      gl.uniform2i(programs.hash.uniforms.uBase, table.base[0], table.base[1]);
+      gl.uniform1f(programs.hash.uniforms.uOne, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
     return true;
   }
 
@@ -298,27 +560,11 @@ void main()
       stencil: false,
       preserveDrawingBuffer: false,
     });
-    if (!gl) {
+    if (!gl || !buildPrograms()) {
       failed = true;
       return false;
     }
-
-    // Float render targets: 32F preferred (16F quantizes the slow R decay).
-    if (gl.getExtension("EXT_color_buffer_float")) {
-      texFormat = { internal: gl.RGBA32F, type: gl.FLOAT };
-    } else if (gl.getExtension("EXT_color_buffer_half_float")) {
-      texFormat = { internal: gl.RGBA16F, type: gl.HALF_FLOAT };
-    } else {
-      failed = true;
-      return false;
-    }
-
-    simProg = buildProgram(SIM_SRC, ["iChannel0", "iResolution", "iTime", "iTimeDelta", "iFrame"]);
-    dispProg = buildProgram(DISPLAY_SRC, ["iChannel0", "iResolution", "iTime"]);
-    if (!simProg || !dispProg) {
-      failed = true;
-      return false;
-    }
+    maxTableSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), 4095);
 
     sizeCanvas();
     if (!allocTargets(canvas.width, canvas.height)) {
@@ -329,15 +575,37 @@ void main()
     window.addEventListener("resize", () => {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
-        // Only realloc while running; start() re-sizes on the next enable.
-        if (!initialized || rafId == null) return;
+        // While off there is nothing to do; start() re-sizes on the next enable.
+        if (!document.body.classList.contains("shader-on")) return;
+        if (rafId == null) return start(); // an earlier resize failed: retry
         sizeCanvas();
-        allocTargets(canvas.width, canvas.height);
+        if (!allocTargets(canvas.width, canvas.height)) stop();
       }, 200);
+    });
+
+    // Phones can take the GPU away from a background tab. Rebuild when it
+    // comes back, and carry on if the rain was on.
+    canvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      stop();
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      failed = !buildPrograms();
+      if (!failed && document.body.classList.contains("shader-on")) start();
     });
 
     initialized = true;
     return true;
+  }
+
+  function useSimProgram({ prog, uniforms }, w, h, t, dt) {
+    gl.useProgram(prog);
+    gl.uniform1i(uniforms.uParticles, 0);
+    gl.uniform1i(uniforms.uDirection, 1);
+    gl.uniform2f(uniforms.iResolution, w, h);
+    gl.uniform1f(uniforms.iTime, t);
+    gl.uniform1f(uniforms.iTimeDelta, dt);
+    gl.uniform1i(uniforms.iFrame, frame);
   }
 
   function render(nowMs) {
@@ -348,30 +616,58 @@ void main()
     const dt = Math.min(Math.max(now - lastTime, 0.001), 0.05);
     lastTime = now;
     const t = now - startTime;
-    const w = canvas.width;
-    const h = canvas.height;
+    const { w, h, states } = targets;
+    const src = states[readIdx];
+    const dst = states[1 - readIdx];
+
+    const useTables = updateHashTables(w, h, t);
+    if (!useTables && !programs.arriveDirect) {
+      // Rarely needed, so compiled on first use to keep the first click quick.
+      programs.arriveDirect = buildProgram(vertSrc("0.0"), arriveSrc(directWorley));
+      if (!programs.arriveDirect) return stop();
+    }
 
     // Simulation pass: read previous frame, write the other buffer.
-    gl.useProgram(simProg.prog);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffers[1 - readIdx]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
     gl.viewport(0, 0, w, h);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, textures[readIdx]);
-    gl.uniform1i(simProg.uniforms.iChannel0, 0);
-    gl.uniform2f(simProg.uniforms.iResolution, w, h);
-    gl.uniform1f(simProg.uniforms.iTime, t);
-    gl.uniform1f(simProg.uniforms.iTimeDelta, dt);
-    gl.uniform1i(simProg.uniforms.iFrame, frame);
+    bindTexture(0, src.particles);
+    bindTexture(1, src.direction);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+    // Every cell is drawn, but clearing spares mobile-style (tiled) GPUs from
+    // loading the old contents first.
+    gl.clearBufferfv(gl.DEPTH, 0, [1]);
+    gl.clearBufferuiv(gl.COLOR, 0, [0, 0, 0, 0]);
+    gl.clearBufferuiv(gl.COLOR, 1, [0, 0, 0, 0]);
+
+    useSimProgram(programs.move, w, h, t, dt);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+    // Cells the move draw discarded still have the far depth, so only they pass.
+    gl.depthMask(false);
+    const arrive = useTables ? programs.arrive : programs.arriveDirect;
+    useSimProgram(arrive, w, h, t, dt);
+    if (useTables) {
+      hashTables.forEach((table, i) => {
+        bindTexture(2 + i, table.tex);
+        gl.uniform1i(arrive.uniforms["uHash" + i], 2 + i);
+        gl.uniform2i(arrive.uniforms["uHashBase" + i], table.base[0], table.base[1]);
+      });
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.DEPTH_TEST);
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+
     // Display pass: colorize the freshly written buffer to the screen.
-    gl.useProgram(dispProg.prog);
+    const { prog, uniforms } = programs.display;
+    gl.useProgram(prog);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
-    gl.bindTexture(gl.TEXTURE_2D, textures[1 - readIdx]);
-    gl.uniform1i(dispProg.uniforms.iChannel0, 0);
-    gl.uniform2f(dispProg.uniforms.iResolution, w, h);
-    gl.uniform1f(dispProg.uniforms.iTime, t);
+    bindTexture(0, dst.particles);
+    gl.uniform1i(uniforms.uParticles, 0);
+    gl.uniform2f(uniforms.iResolution, w, h);
+    gl.uniform1f(uniforms.iTime, t);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     readIdx = 1 - readIdx;
@@ -383,7 +679,7 @@ void main()
     // Targets are released on stop() to reclaim GPU memory, so rebuild them
     // (and pick up any window resize that happened while off).
     sizeCanvas();
-    if (textures.length === 0) {
+    if (!targets) {
       if (!allocTargets(canvas.width, canvas.height)) return;
     }
     const now = performance.now() * 0.001;
@@ -402,7 +698,7 @@ void main()
 
   function setEnabled(on, toggle) {
     if (on && !initGL()) {
-      // WebGL2 or float buffers unavailable: hide the toggle entirely.
+      // WebGL2 unavailable: hide the toggle entirely.
       if (toggle) toggle.style.display = "none";
       document.body.classList.remove("shader-on");
       return;
