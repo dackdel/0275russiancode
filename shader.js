@@ -330,7 +330,7 @@ void main()
     // r = intensity, a = trail
     vec4 buf = uintBitsToFloat(texture(uParticles, uv).xy&0x3fffffffu).xxxy;
 
-    vec3 col = (0.8 + (0.2*buf.r+0.1)*cos(buf.a*8.0+iTime+uv.xyx+vec3(0.2,3.2,4)))*((0.2*buf.a)+(1.2*buf.r)+0.2);
+    vec3 col = (0.8 + (0.2*buf.r+0.1)*cos(buf.a*8.0+iTime+uv.xyx+vec3(0.2,3.2,4)))*((0.2*buf.a)+(1.2*buf.r)); // no rain, no light: pure black
 
     fragColor = vec4(col,1.0);
 }`;

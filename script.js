@@ -58,39 +58,98 @@ document.addEventListener("DOMContentLoaded", () => {
 // =========================
 //  CLOCK FACE / GLASS
 // =========================
+// The dial radius (50) divided by a power of the golden ratio.
+function goldenStep(power) {
+  return 50 / Math.pow((1 + Math.sqrt(5)) / 2, power);
+}
+
 function buildDialMarks() {
   if (!hourMarksContainer) return;
 
   // Positions are percentages of the clock face, so the dial scales with it
-  // (no resize handling needed). Radius: 41.4% of diameter (145/350).
-  const radius = 41.4;
+  // (no resize handling needed). The numbers sit where the minute hand ends.
+  const radius = goldenStep(0.5); // 39.31
 
-  for (let i = 0; i < 60; i++) {
-    if (i % 5 === 0) {
-      const hourIndex = i / 5;
-      const numberEl  = document.createElement("div");
-      numberEl.className = "clock-number";
+  hourMarksContainer.appendChild(buildDialMarkings());
 
-      const angleRad = (i * 6 * Math.PI) / 180;
+  for (let hourIndex = 0; hourIndex < 12; hourIndex++) {
+    const numberEl = document.createElement("div");
+    numberEl.className = "clock-number";
 
-      numberEl.style.left = `${50 + Math.sin(angleRad) * radius}%`;
-      numberEl.style.top  = `${50 - Math.cos(angleRad) * radius}%`;
+    const angleRad = (hourIndex * 30 * Math.PI) / 180;
 
-      // Numbers counterclockwise: 12, 11, ..., 1
-      numberEl.textContent = hourIndex === 0 ? "12" : (12 - hourIndex).toString();
+    numberEl.style.left = `${50 + Math.sin(angleRad) * radius}%`;
+    numberEl.style.top  = `${50 - Math.cos(angleRad) * radius}%`;
 
-      hourMarksContainer.appendChild(numberEl);
+    // Numbers counterclockwise: 12, 11, ..., 1
+    numberEl.textContent = hourIndex === 0 ? "12" : (12 - hourIndex).toString();
 
-      if (accentMarksContainer) {
-        accentMarksContainer.appendChild(numberEl.cloneNode(true));
-      }
-    } else {
-      const marker = document.createElement("div");
-      marker.className = "minute-marker";
-      marker.style.transform = `rotate(${i * 6}deg)`;
-      hourMarksContainer.appendChild(marker);
+    hourMarksContainer.appendChild(numberEl);
+
+    if (accentMarksContainer) {
+      accentMarksContainer.appendChild(numberEl.cloneNode(true));
     }
   }
+}
+
+// Outer ring, inner ring and dotted circle, as one SVG.
+// Units are cqi (dial radius = 50). Sizes step down from the radius by powers
+// of the golden ratio, the same ladder the hands use in style.css.
+function buildDialMarkings() {
+  const step = goldenStep;
+
+  const secondHand = step(0.25);             // 44.33, its length
+  const ringOuter  = secondHand + secondHand / 50 * step(5); // 48.33, one arrowhead further out
+  const innerRing  = step(0.75);             // 34.85, outside the date and city
+  const dotCircle  = step(1.5);              // 24.29, path of the hour hand's tip
+  const longTick   = step(5.5);              // 3.54
+  const mediumTick = step(6.5);              // 2.19
+  const shortTick  = step(8.5);              // 0.84
+
+  const point = (deg, r) => {
+    const a = (deg * Math.PI) / 180;
+    return `${(Math.sin(a) * r).toFixed(3)} ${(-Math.cos(a) * r).toFixed(3)}`;
+  };
+  const line   = (deg, from, to) => `M${point(deg, from)}L${point(deg, to)}`;
+  const circle = (r) => `M0 ${-r}A${r} ${r} 0 1 1 0 ${r}A${r} ${r} 0 1 1 0 ${-r}`;
+
+  let major = "", minor = "", fine = "", innerMajor = "", innerMinor = "";
+  for (let i = 0; i < 300; i++) {
+    const deg = i * 1.2; // five steps per minute
+    if (i % 25 === 0) {
+      major      += line(deg, ringOuter, ringOuter - longTick);
+      innerMajor += line(deg, innerRing, innerRing - mediumTick);
+    } else if (i % 5 === 0) {
+      minor      += line(deg, ringOuter, ringOuter - mediumTick);
+      innerMinor += line(deg, innerRing, innerRing - shortTick);
+    } else {
+      fine += line(deg, ringOuter, ringOuter - shortTick);
+    }
+  }
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("class", "dial-markings");
+  svg.setAttribute("viewBox", "-50 -50 100 100");
+  svg.setAttribute("aria-hidden", "true");
+
+  const shapes = {
+    "circle": circle(ringOuter) + circle(innerRing),
+    "fine": fine,
+    "minor": minor,
+    "major": major,
+    "inner-minor": innerMinor,
+    "inner-major": innerMajor,
+    "dots": circle(dotCircle),
+  };
+  for (const [name, d] of Object.entries(shapes)) {
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("class", `mark-${name}`);
+    path.setAttribute("d", d);
+    if (name === "dots") path.setAttribute("pathLength", "120");
+    svg.appendChild(path);
+  }
+  return svg;
 }
 
 // =========================
@@ -223,7 +282,25 @@ function updateClock(force) {
     const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const city   = tzName.split("/").pop().replace(/_/g, " ");
     timezoneDisplay.textContent = city;
+    fitCityName();
+    // Measure again once Inter has loaded; the fallback font is a different width.
+    document.fonts?.load("500 16px Inter").then(fitCityName, () => {});
     timezoneDisplay.setAttribute("data-initialized", "true");
+  }
+}
+
+// Shrink a wide city name so its lower corners clear the inner ring's ticks.
+function fitCityName() {
+  const maxWidth  = 20; // cqi
+  const faceWidth = clockFace.getBoundingClientRect().width;
+  if (!faceWidth) return;
+
+  timezoneDisplay.style.removeProperty("--fit");
+  const text = document.createRange();
+  text.selectNodeContents(timezoneDisplay);
+  const width = (text.getBoundingClientRect().width / faceWidth) * 100;
+  if (width > maxWidth) {
+    timezoneDisplay.style.setProperty("--fit", maxWidth / width);
   }
 }
 

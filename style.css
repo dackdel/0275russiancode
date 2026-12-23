@@ -6,33 +6,49 @@
   src: url("fonts/Inter-Variable.woff2") format("woff2");
 }
 
-/* Custom CSS properties for light angle animations */
-@property --primary-light-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: -45deg;
-}
-
-@property --dark-edge-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 135deg;
-}
-
 :root {
-  --inner-shadow-opacity: 0.15;
   --reflection-opacity: 0.5;
   --glossy-opacity: 0.3;
   --shadow-layer1-opacity: 0.1;
   --shadow-layer2-opacity: 0.1;
   --shadow-layer3-opacity: 0.1;
   --second-hand-color: #F36505;
-  --second-hand-width: max(1.5px, 0.57cqi);
   --hand-color: #000000;
-  --minute-marker-color: rgba(0, 0, 0, 0.5);
-  --minute-marker-opacity: 0.6;
+  --marking-color: rgb(50, 50, 50);
   --hour-number-color: rgba(50, 50, 50, 0.9);
   --hour-number-opacity: 1;
+
+  /* Hand proportions: every size steps down from the dial radius (50cqi) by
+     powers of the golden ratio. Resulting cqi values are on the right. */
+  --phi: 1.618034;
+  --phi3: 4.236068;
+  --phi4: 6.854102;
+  --phi5: 11.09017;
+
+  --minute-length: calc(50cqi / 1.27202);                    /* radius / phi^1/2: 39.31 */
+  --hour-length: calc(var(--minute-length) / var(--phi));    /* 24.29 */
+  --second-length: calc(50cqi / 1.127838);                   /* radius / phi^1/4: 44.33 */
+
+  --hour-width: calc(var(--hour-length) / var(--phi5));      /* 2.19 */
+  --minute-width: calc(var(--hour-width) / var(--phi));      /* 1.35 */
+  --second-hand-width: max(1.5px, calc(var(--minute-width) / var(--phi3))); /* 0.32 */
+
+  --hand-point: calc(var(--hour-length) / var(--phi3));      /* 5.73 */
+  --hour-tail: calc(var(--hour-length) / var(--phi4));       /* 3.54 */
+  --minute-tail: calc(var(--minute-length) / var(--phi4));   /* 5.73 */
+  --cap-radius: var(--hour-width);                           /* 2.19 */
+  --cap-dot-radius: calc(var(--cap-radius) / 2.058171);      /* cap / phi^3/2: 1.06 */
+  --second-tail: calc(var(--second-length) / var(--phi3));   /* 10.47 */
+  --second-head: calc(var(--second-length) / var(--phi5));   /* 4.00, also the tail bar */
+  --second-bar-width: calc(var(--second-head) / var(--phi3)); /* 0.94 */
+
+  /* Text on the same ladder. The numbers sit on the circle the minute hand's
+     tip draws (set in script.js). */
+  --number-size: var(--hand-point);                          /* 5.73 */
+  --date-size: calc(var(--number-size) / var(--phi));        /* 3.54 */
+  --name-size: calc(var(--date-size) / 1.27202);             /* date / phi^1/2: 2.78 */
+  --name-radius: calc(50cqi / var(--phi));                   /* 30.90, the golden section */
+  --date-radius: calc(var(--name-radius) - var(--second-head)); /* 26.90, one arrowhead in */
 }
 
 * {
@@ -58,17 +74,20 @@ body {
 
 /* Dark Mode Styles */
 body.dark-mode {
-  background-color: #1a1a1a;
+  --hand-color: #f4f6f6;
+  background-color: #000;
 }
 
+/* Pure black dial for AMOLED screens. The glass highlights can't show on
+   black, so they are switched off instead of being drawn for nothing. */
 body.dark-mode .glass-clock-face {
-  background-color: rgba(40, 40, 40, 0.5);
-  background-image: linear-gradient(
-    -75deg,
-    rgba(60, 60, 60, 0.3),
-    rgba(80, 80, 80, 0.4),
-    rgba(60, 60, 60, 0.3)
-  );
+  background: #000;
+}
+
+body.dark-mode .glass-glossy-overlay,
+body.dark-mode .glass-reflection,
+body.dark-mode .glass-reflection-overlay {
+  display: none;
 }
 
 body.dark-mode .clock-number {
@@ -76,8 +95,8 @@ body.dark-mode .clock-number {
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 
-body.dark-mode .minute-marker {
-  background-color: rgba(180, 180, 180, 0.5);
+body.dark-mode .dial-markings {
+  --marking-color: rgb(220, 220, 220);
 }
 
 body.dark-mode .logo-subtext,
@@ -87,8 +106,9 @@ body.dark-mode .clock-timezone {
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.3);
 }
 
+/* No dotted page pattern in the dark, so the background is pure black. */
 body.dark-mode svg pattern circle {
-  fill: rgba(255, 255, 255, 0.1);
+  fill: none;
 }
 
 /* Dark Mode Toggle Button */
@@ -170,8 +190,7 @@ body.shader-on .shader-bg {
 /* The rain moves behind these every frame, so their blur would be redone every
    frame too. That halves the frame rate in Firefox-based browsers. */
 body.shader-on .dark-mode-toggle,
-body.shader-on .shader-toggle,
-body.shader-on .clock-center-blur {
+body.shader-on .shader-toggle {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -257,7 +276,6 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
 }
 
 .glass-clock-face {
-  --border-width: clamp(1.5px, 0.57cqi, 4px);
   position: relative;
   width: 100cqi;
   height: 100cqi;
@@ -272,9 +290,7 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
   /* No backdrop-filter here: combined with this element's box-shadow it
      triggers a compositing bug (mobile WebKit especially) that smears a
      blurred halo outside the border-radius clip. */
-  box-shadow: inset 0 1.83cqi 1.83cqi rgba(0, 0, 0, 0.1),
-    inset 0 -1.83cqi 1.83cqi rgba(255, 255, 255, 0.5),
-    2.86cqi 1.43cqi 2.86cqi rgba(0, 0, 0, var(--shadow-layer1-opacity)),
+  box-shadow: 2.86cqi 1.43cqi 2.86cqi rgba(0, 0, 0, var(--shadow-layer1-opacity)),
     2.86cqi 5.71cqi 5.71cqi rgba(0, 0, 0, var(--shadow-layer2-opacity)),
     2.86cqi 15.71cqi 14.29cqi rgba(0, 0, 0, var(--shadow-layer3-opacity));
   z-index: 3;
@@ -284,89 +300,6 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
   transition: all 400ms cubic-bezier(0.25, 1, 0.5, 1);
   user-select: none;
   -webkit-user-select: none;
-}
-
-/* Enhanced clock border effect */
-.glass-clock-face::after {
-  content: "";
-  position: absolute;
-  z-index: 10;
-  inset: 0;
-  border-radius: 50%;
-  width: calc(100% + var(--border-width));
-  height: calc(100% + var(--border-width));
-  top: calc(0% - var(--border-width) / 2);
-  left: calc(0% - var(--border-width) / 2);
-  padding: var(--border-width);
-  box-sizing: border-box;
-  background: conic-gradient(
-      from var(--primary-light-angle) at 50% 50%,
-      rgba(255, 255, 255, 1),
-      rgba(255, 255, 255, 0.2) 5% 40%,
-      rgba(255, 255, 255, 1) 50%,
-      rgba(255, 255, 255, 0.2) 60% 95%,
-      rgba(255, 255, 255, 1)
-    ),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.5));
-  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  mask-composite: exclude;
-  box-shadow: inset 0 0 0 calc(var(--border-width) / 2) rgba(255, 255, 255, 0.9),
-    0 0 3.43cqi rgba(255, 255, 255, 0.8);
-  transition: all 400ms cubic-bezier(0.25, 1, 0.5, 1),
-    --primary-light-angle 500ms ease;
-  opacity: 0.9;
-}
-
-/* Edge highlight ring */
-.glass-edge-highlight {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.8);
-  box-shadow: 0 0 2.86cqi rgba(255, 255, 255, 0.5);
-  z-index: 8;
-  pointer-events: none;
-  opacity: 0.6;
-}
-
-/* Dark edge shadow for bottom-right contrast - INNER SHADOW */
-.glass-edge-shadow {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  box-shadow: inset -1.43cqi 1.43cqi 4.29cqi rgba(0, 0, 0, 0.3),
-    inset -2.29cqi 2.29cqi 5.71cqi rgba(0, 0, 0, 0.2);
-  z-index: 7;
-  pointer-events: none;
-  opacity: var(--inner-shadow-opacity);
-}
-
-/* Dark edge effect for enhanced glossiness - INNER SHADOW */
-.glass-dark-edge {
-  position: absolute;
-  z-index: 9;
-  inset: 0;
-  border-radius: 50%;
-  width: calc(100% + var(--border-width));
-  height: calc(100% + var(--border-width));
-  top: calc(0% - var(--border-width) / 2);
-  left: calc(0% - var(--border-width) / 2);
-  padding: var(--border-width);
-  box-sizing: border-box;
-  background: conic-gradient(
-    from var(--dark-edge-angle) at 50% 50%,
-    rgba(0, 0, 0, 0.5),
-    rgba(0, 0, 0, 0) 5% 40%,
-    rgba(0, 0, 0, 0.5) 50%,
-    rgba(0, 0, 0, 0) 60% 95%,
-    rgba(0, 0, 0, 0.5)
-  );
-  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  mask-composite: exclude;
-  transition: all 400ms cubic-bezier(0.25, 1, 0.5, 1),
-    --dark-edge-angle 500ms ease;
-  box-shadow: inset 0 0 0 calc(var(--border-width) / 2) rgba(0, 0, 0, 0.2);
-  opacity: var(--inner-shadow-opacity);
 }
 
 /* Prominent glossy overlay */
@@ -387,9 +320,7 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
   z-index: 6;
   mix-blend-mode: overlay;
   opacity: var(--glossy-opacity);
-  filter: blur(2.86cqi);
-  /* Safari won't clip filtered layers to the face's overflow:hidden
-     border-radius; clip-path applies after the blur and is respected. */
+  /* Safari may not clip blended layers to the face's rounded overflow. */
   -webkit-clip-path: circle(50%);
   clip-path: circle(50%);
 }
@@ -397,7 +328,7 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
 /* Glass reflection overlay */
 .glass-reflection-overlay {
   position: absolute;
-  inset: 2.86cqi;
+  inset: 0;
   border-radius: 50%;
   background: radial-gradient(
     ellipse at 30% 30%,
@@ -411,11 +342,8 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
   mix-blend-mode: overlay;
   opacity: 0.7;
   transform: rotate(-15deg);
-  filter: blur(2.86cqi);
-  /* Safari filter-clip bug; radius extends past the 2.86cqi inset so the
-     clip lands exactly on the face edge, matching the old overflow clip. */
-  -webkit-clip-path: circle(calc(50% + 2.86cqi));
-  clip-path: circle(calc(50% + 2.86cqi));
+  -webkit-clip-path: circle(50%);
+  clip-path: circle(50%);
 }
 
 /* Light reflection effect */
@@ -433,8 +361,6 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
   z-index: 10;
   mix-blend-mode: soft-light;
   opacity: var(--reflection-opacity);
-  filter: blur(2.86cqi);
-  /* Safari filter-clip bug; clip to this layer's own semicircle shape. */
   -webkit-clip-path: inset(0 round 50cqi 50cqi 0 0);
   clip-path: inset(0 round 50cqi 50cqi 0 0);
 }
@@ -449,9 +375,7 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
 }
 
 .glass-effect-wrapper:active .glass-clock-face {
-  box-shadow: inset 0 1.83cqi 1.83cqi rgba(0, 0, 0, 0.1),
-    inset 0 -1.83cqi 1.83cqi rgba(255, 255, 255, 0.4),
-    0 1.43cqi 5.71cqi rgba(0, 0, 0, 0.1),
+  box-shadow: 0 1.43cqi 5.71cqi rgba(0, 0, 0, 0.1),
     0 2.86cqi 8.57cqi rgba(0, 0, 0, 0.1),
     0 4.29cqi 11.43cqi rgba(0, 0, 0, 0.1);
 }
@@ -470,9 +394,9 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
    with the second hand; the accent numbers inside counter-rotate so they
    stay visually fixed while the wedge sweeps over them. */
 .sweep-rotator {
-  /* Half the wedge's angular width. The hand is 0.57cqi wide and the
-     numerals sit at a 41.4cqi radius, so it subtends ~0.8deg out there. */
-  --sweep-half: 0.4deg;
+  /* Half the wedge's angular width. The hand is 0.32cqi wide and the
+     numerals sit at a 39.3cqi radius, so it subtends ~0.46deg out there. */
+  --sweep-half: 0.23deg;
   position: absolute;
   inset: 0;
   z-index: 16;
@@ -500,22 +424,28 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   text-shadow: none;
 }
 
-/* Minute marker as lines */
-.minute-marker {
+/* Dial markings, one SVG built in script.js. 1 unit = 1cqi. */
+.dial-markings {
   position: absolute;
-  width: max(1px, 0.29cqi);
-  height: 2.86cqi;
-  background-color: var(--minute-marker-color);
-  top: 2.86cqi;
-  left: 50cqi;
-  transform-origin: center 47.14cqi;
-  box-shadow: 0 0 2px rgba(255, 255, 255, 0.3);
-  opacity: var(--minute-marker-opacity);
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: var(--marking-color);
+  pointer-events: none;
 }
+
+.mark-major { stroke-width: 0.52; opacity: 0.8; }
+.mark-minor { stroke-width: 0.32; opacity: 0.6; }
+.mark-fine { stroke-width: 0.2; opacity: 0.4; }
+.mark-circle { stroke-width: 0.12; opacity: 0.4; }
+.mark-inner-major { stroke-width: 0.2; opacity: 0.6; }
+.mark-inner-minor { stroke-width: 0.2; opacity: 0.4; }
+.mark-dots { stroke-width: 0.26; stroke-linecap: round; stroke-dasharray: 0 1; opacity: 0.5; }
 
 .clock-number {
   position: absolute;
-  font-size: 4.57cqi;
+  font-size: var(--number-size);
   font-weight: 500;
   color: var(--hour-number-color);
   text-align: center;
@@ -541,95 +471,139 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
 }
 
 .hour-hand {
-  width: 2.86cqi;
-  height: 27.14cqi;
-  background-color: var(--hand-color);
-  margin-left: -1.43cqi;
-  border-radius: 0.86cqi;
-  box-shadow: 0 0 1.43cqi rgba(0, 0, 0, 0.3);
+  --hand-width: var(--hour-width);
+  --hand-tail: var(--hour-tail);
+  height: var(--hour-length);
 }
 
 .minute-hand {
-  width: 2cqi;
-  height: 40cqi;
-  background-color: var(--hand-color);
-  margin-left: -1cqi;
-  border-radius: 0.57cqi;
-  box-shadow: 0 0 1.43cqi rgba(0, 0, 0, 0.3);
+  --hand-width: var(--minute-width);
+  --hand-tail: var(--minute-tail);
+  height: var(--minute-length);
 }
 
-/* Clock center dot */
+.hour-hand,
+.minute-hand {
+  width: var(--hand-width);
+  margin-left: calc(var(--hand-width) / -2);
+}
+
+/* Soft shadow. Separate from the shape, because clip-path would cut it off. */
+.clock-hand::before {
+  content: "";
+  position: absolute;
+  inset: calc(var(--hand-point) / 2) 30% calc(-1 * var(--hand-tail));
+  box-shadow: 0 0 1.43cqi calc(var(--hand-width) / 5) rgba(0, 0, 0, 0.3);
+}
+
+/* Straight bar with a pencil point and a square tail behind the center */
+.clock-hand::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 calc(-1 * var(--hand-tail));
+  background-color: var(--hand-color);
+  clip-path: polygon(
+    50% 0,
+    100% var(--hand-point),
+    100% 100%,
+    0 100%,
+    0 var(--hand-point)
+  );
+}
+
+/* Center cap: black disc with a thin pale ring and an orange dot, on top of
+   all three hands */
 .clock-center-dot {
   position: absolute;
-  width: 3.43cqi;
-  height: 3.43cqi;
-  background: var(--second-hand-color);
+  width: calc(2 * var(--cap-radius));
+  height: calc(2 * var(--cap-radius));
+  background: radial-gradient(
+    circle closest-side,
+    var(--second-hand-color) calc(var(--cap-dot-radius) - 0.5px),
+    #090b0a calc(var(--cap-dot-radius) + 0.5px)
+  );
   border-radius: 50%;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
   z-index: 17;
-  box-shadow: 0 0 2.29cqi rgba(255, 107, 0, 0.4);
+  box-shadow: 0 0 0 max(1px, 0.14cqi) #d8dbda;
 }
 
 /* Second hand container */
-.second-hand-container {
+.second-hand-container,
+.second-hand-shadow {
   position: absolute;
   width: var(--second-hand-width);
-  height: 42.86cqi;
-  top: 7.14cqi;
+  height: var(--second-length);
+  top: calc(50cqi - var(--second-length));
   left: 50cqi;
   margin-left: calc(var(--second-hand-width) / -2);
   transform-origin: 50% 100%;
+}
+
+.second-hand-container {
   z-index: 17;
 }
 
-/* Second hand */
+/* Second hand line, from inside the arrowhead to the tail bar */
 .second-hand {
   position: absolute;
   width: 100%;
-  height: 100%;
-  background-color: var(--second-hand-color);
-  bottom: 0;
+  top: calc(var(--second-head) / var(--phi));
+  bottom: calc(var(--second-head) - var(--second-tail));
   left: 0;
+  background-color: var(--second-hand-color);
   box-shadow: 0 0 1.43cqi rgba(255, 107, 0, 0.5);
 }
 
-/* Second hand counterweight */
+/* Second hand tail bar */
 .second-hand-counterweight {
   position: absolute;
-  width: 1.71cqi;
-  height: 4cqi;
+  width: var(--second-bar-width);
+  height: var(--second-head);
   background-color: var(--second-hand-color);
-  bottom: -4cqi;
+  bottom: calc(-1 * var(--second-tail));
   left: 50%;
   transform: translateX(-50%);
-  border-radius: 0 0 1.14cqi 1.14cqi;
   box-shadow: 0 0 1.43cqi rgba(255, 107, 0, 0.5);
 }
 
-/* Second hand tip circle */
+/* Second hand arrowhead */
 .second-hand-tip {
   position: absolute;
-  width: 2.29cqi;
-  height: 2.29cqi;
-  background-color: var(--second-hand-color);
-  border-radius: 50%;
+  width: var(--second-head);
+  height: var(--second-head);
   top: 0;
   left: 50%;
-  transform: translate(-50%, -50%);
-  box-shadow: 0 0 1.43cqi rgba(255, 107, 0, 0.5);
+  transform: translateX(-50%);
+}
+
+.second-hand-tip::before {
+  content: "";
+  position: absolute;
+  inset: 35%;
+  border-radius: 50%;
+  box-shadow: 0 0 1.43cqi 0.29cqi rgba(255, 107, 0, 0.5);
+}
+
+/* Straight front edges, widest at the golden section (61.8%), then back edges
+   that curve in to the line. */
+.second-hand-tip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: var(--second-hand-color);
+  clip-path: polygon(
+    50% 0, 100% 61.8%,
+    88.2% 65.8%, 78.1% 70.4%, 69.7% 75.6%, 63.1% 81.4%, 57% 90.2%, 54% 100%,
+    46% 100%, 43% 90.2%, 36.9% 81.4%, 30.3% 75.6%, 21.9% 70.4%, 11.8% 65.8%,
+    0 61.8%
+  );
 }
 
 /* Second hand shadow */
 .second-hand-shadow {
-  position: absolute;
-  width: var(--second-hand-width);
-  height: 42.86cqi;
-  top: 7.14cqi;
-  left: 50cqi;
-  margin-left: calc(var(--second-hand-width) / -2);
-  transform-origin: 50% 100%;
   z-index: 14;
   opacity: 0.3;
 }
@@ -646,42 +620,25 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   box-shadow: 0 0 1.43cqi 0.29cqi rgba(0, 0, 0, 0.15);
 }
 
-/* Second hand shadow counterweight */
+/* Second hand shadow tail */
 .second-hand-shadow::after {
   content: "";
   position: absolute;
-  width: 2.29cqi;
-  height: 4.57cqi;
+  width: var(--second-bar-width);
+  height: var(--second-tail);
   background: transparent;
-  bottom: -4.57cqi;
+  bottom: calc(-1 * var(--second-tail));
   left: 50%;
   transform: translateX(-50%);
   box-shadow: 0 0 1.43cqi 0.29cqi rgba(0, 0, 0, 0.15);
-}
-
-/* Inner blur circle */
-.clock-center-blur {
-  position: absolute;
-  width: 10.29cqi;
-  height: 10.29cqi;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  background-color: rgba(255, 255, 255, 0.35);
-  border-radius: 50%;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-  z-index: 16;
-  pointer-events: none;
-  box-shadow: 0 0 5.71cqi rgba(255, 255, 255, 0.4),
-    inset 0 0 2.29cqi rgba(255, 255, 255, 0.6);
 }
 
 .clock-logo {
   position: absolute;
   width: 100%;
   text-align: center;
-  top: 20cqi;
+  top: calc(50cqi - var(--name-radius));
+  transform: translateY(-50%);
   left: 0;
   z-index: 15;
   opacity: 0.9;
@@ -691,54 +648,66 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
 
 .logo-subtext {
   font-family: "Inter", sans-serif;
-  font-size: 2.86cqi;
+  font-size: var(--name-size);
+  line-height: 1;
   font-weight: 500;
   letter-spacing: 0.2em;
+  text-indent: 0.2em; /* balances the space after the last letter */
   color: rgba(50, 50, 50, 0.7);
-  margin-top: 0.57cqi;
   text-shadow: 0 1px 1px rgba(255, 255, 255, 0.3);
   text-transform: uppercase;
 }
 
 .clock-date {
   position: absolute;
-  font-size: 3.14cqi;
+  font-size: var(--date-size);
   font-weight: 400;
   color: rgba(50, 50, 50, 0.75);
   text-align: center;
   width: 40cqi;
   height: auto;
   line-height: 1;
-  bottom: 21.43cqi;
+  top: calc(50cqi + var(--date-radius));
+  transform: translateY(-50%);
   left: 30cqi;
   text-shadow: 0 1px 1px rgba(255, 255, 255, 0.3);
   z-index: 15;
   user-select: none;
   pointer-events: none;
   letter-spacing: 0.05em;
+  text-indent: 0.05em;
   text-transform: uppercase;
 }
 
 .clock-timezone {
   position: absolute;
-  font-size: 3.14cqi;
+  font-size: calc(var(--name-size) * var(--fit, 1)); /* --fit: script.js */
   font-weight: 500;
   color: rgba(50, 50, 50, 0.7);
   text-align: center;
   width: 40cqi;
   height: auto;
   line-height: 1;
-  bottom: 17.14cqi;
+  top: calc(50cqi + var(--name-radius));
+  transform: translateY(-50%);
   left: 30cqi;
   text-shadow: 0 1px 1px rgba(255, 255, 255, 0.3);
   z-index: 15;
   user-select: none;
   pointer-events: none;
   letter-spacing: 0.1em;
+  text-indent: 0.1em;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
 /* Legibility at small clock sizes (smartwatch and similar) */
+@container (max-width: 260px) {
+  .mark-fine {
+    display: none;
+  }
+}
+
 @container (max-width: 220px) {
   .clock-number {
     font-weight: 600;
