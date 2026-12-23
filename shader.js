@@ -9,6 +9,9 @@
 //                      the costly wind noise runs there and nowhere else)
 //    3. display pass:  colorizes the result to the screen
 //
+//  The canvas lies on top of the clock. On the dial it only draws inside the
+//  hour hand, the minute hand and the numbers, so the rain shows through them.
+//
 //  State is 12 bytes per cell, packed without losing a bit:
 //    particles  RG32UI  x = R bits | dir << 30
 //                       y = A bits | (dir >> 2) << 30 | flag << 31
@@ -22,6 +25,10 @@
 
 (function () {
   "use strict";
+
+  // The dial radius (50) stepped down by a power of the golden ratio, as a GLSL
+  // number. The hands' sizes in style.css are on the same ladder.
+  const golden = (power) => (50 / Math.pow((1 + Math.sqrt(5)) / 2, power)).toFixed(4);
 
   // Fullscreen triangle at a fixed clip-space depth.
   const vertSrc = (z) => `#version 300 es
@@ -317,22 +324,97 @@ void main()
 
   const DISPLAY_SRC = `${HEAD_SRC}
 uniform usampler2D uParticles;
+uniform sampler2D uNumbers; // shapes of the numbers, over the dial's square
 uniform vec2 iResolution;
 uniform float iTime;
+uniform vec2 uPage;         // size of the canvas on the page, in CSS pixels
+uniform vec3 uDial;         // center and radius on the page
+uniform vec2 uHands[3];     // directions of the hour, minute and second hand
+uniform float uOpen;        // 0 keeps the rain out of the hands and numbers
+uniform vec3 uWisp;         // direction of the number to leave out, and how much
 
 out vec4 fragColor;
+
+// The dial is measured in cqi, as in style.css: its radius is 50.
+const float HAND_POINT = ${golden(4.5)};
+const float HEAD = ${golden(5.25)};
+// The rain is brighter and more colorful on the dial, to stand out in thin shapes.
+const float GAIN = 3.5;
+const float SATURATION = 2.5;
+
+float px; // pixels per cqi
+
+// Antialiased coverage at d cqi inside an edge.
+float cover(float d) { return clamp(d*px+0.5, 0.0, 1.0); }
+
+// Position along a hand (x) and distance from its center line (y).
+vec2 onHand(vec2 p, vec2 dir) { return vec2(dot(p, dir), abs(p.x*dir.y-p.y*dir.x)); }
+
+// Straight bar with a pencil point, like .clock-hand::after, grown by an edge.
+float hand(vec2 h, float len, float width, float tail, float edge)
+{
+    float halfWidth = 0.5*width*clamp((len-h.x)/HAND_POINT, 0.0, 1.0)+edge;
+    return cover(halfWidth-h.y)*cover(len+edge-h.x)*cover(h.x+tail+edge);
+}
+float minuteHand(vec2 h, float edge) { return hand(h, ${golden(0.5)}, ${golden(7.5)}, ${golden(4.5)}, edge); }
+
+// The orange hand: line, tail bar and arrowhead.
+float secondHand(vec2 h)
+{
+    float len = ${golden(0.25)};
+    float tail = ${golden(3.25)};
+    float halfWidth = max(0.75/px, 0.5*${golden(10.5)});
+    if (h.x < HEAD-tail) halfWidth = 0.5*${golden(8.25)};
+    float s = (len-h.x)/HEAD;
+    if (s < 1.0)
+    {
+        float back = 1.0-(s-0.618)/0.382;
+        halfWidth = HEAD*(s < 0.618 ? 0.5*s/0.618 : 0.04+0.46*back*back);
+    }
+    return cover(halfWidth-h.y)*cover(len-h.x)*cover(h.x+tail);
+}
+
+// How much of the rain shows at p on the dial.
+float dialWindow(vec2 p)
+{
+    float w = texture(uNumbers, vec2(0.5+p.x*0.01, 0.5-p.y*0.01)).r;
+    w *= 1.0-uWisp.z*step(0.9659*length(p), dot(p, uWisp.xy)); // 15 degrees either side
+    w = max(w, hand(onHand(p, uHands[0]), ${golden(1.5)}, ${golden(6.5)}, ${golden(5.5)}, 0.0));
+    // The minute hand has a thin black edge that keeps it apart from the rest.
+    vec2 minute = onHand(p, uHands[1]);
+    w *= 1.0-minuteHand(minute, max(1.0/px, ${golden(11.5)}));
+    w = max(w, minuteHand(minute, 0.0));
+    if (w == 0.0) return 0.0;
+    // The orange hand and the center cap lie on top.
+    return w*(1.0-secondHand(onHand(p, uHands[2])))*cover(length(p)-${golden(6.5)}-max(1.0/px, 0.14));
+}
 
 void main()
 {
     vec2 fragCoord = gl_FragCoord.xy;
     vec2 uv = fragCoord/iResolution.xy;
 
+    px = uDial.z/50.0;
+    // Not fragCoord: while the window is resized, the old picture is stretched.
+    vec2 p = (uv*uPage-uDial.xy)/px;
+    float outside = cover(length(p)-50.0);
+    float window = outside < 1.0 ? uOpen*dialWindow(p) : 0.0;
+    float shown = max(outside, window);
+    if (shown == 0.0) { fragColor = vec4(0.0); return; }
+
     // r = intensity, a = trail
     vec4 buf = uintBitsToFloat(texture(uParticles, uv).xy&0x3fffffffu).xxxy;
 
     vec3 col = (0.8 + (0.2*buf.r+0.1)*cos(buf.a*8.0+iTime+uv.xyx+vec3(0.2,3.2,4)))*((0.2*buf.a)+(1.2*buf.r)); // no rain, no light: pure black
 
-    fragColor = vec4(col,1.0);
+    if (window > 0.0)
+    {
+        float gray = (col.r+col.g+col.b)/3.0;
+        col = clamp(mix(vec3(gray), col, SATURATION)*GAIN, 0.0, 1.0);
+    }
+
+    // As opaque as it is bright, so the rain adds light to what is below it.
+    fragColor = vec4(col, max(col.r, max(col.g, col.b)))*shown;
 }`;
 
   // ----- GL state -----
@@ -341,6 +423,8 @@ void main()
   let programs = null;
   let targets = null; // { w, h, states: [{ particles, direction, fbo } x2], depth }
   let hashTables = [null, null, null, null]; // { tex, fbo, size, base }
+  let clockFace = null;
+  let numberMask = null; // { tex, size }
   let maxTableSize = 0;
   let readIdx = 0;
   let frame = 0;
@@ -537,6 +621,85 @@ void main()
     return true;
   }
 
+  function releaseNumberMask() {
+    if (numberMask) gl.deleteTexture(numberMask.tex);
+    numberMask = null;
+  }
+
+  // Draws the numbers' shapes into a texture, at twice the dial's size for
+  // smooth edges. Only needed again when the dial changes size. Reads the orange
+  // copies of the numbers, because intro.js changes the others while it draws.
+  function updateNumberMask() {
+    const size = clockFace.offsetWidth;
+    if (numberMask && numberMask.size === size) return;
+    releaseNumberMask();
+
+    const mask = document.createElement("canvas");
+    mask.width = mask.height = size * 2;
+    const ctx = mask.getContext("2d");
+    ctx.scale(2, 2);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    clockFace.querySelectorAll("#clock-hour-marks-accent .clock-number").forEach((el) => {
+      const { fontWeight, fontSize, fontFamily } = getComputedStyle(el);
+      ctx.font = `${fontWeight} ${fontSize} ${fontFamily}`;
+      const text = ctx.measureText(el.textContent);
+      ctx.fillText(
+        el.textContent,
+        (parseFloat(el.style.left) / 100) * size,
+        (parseFloat(el.style.top) / 100) * size +
+          (text.fontBoundingBoxAscent - text.fontBoundingBoxDescent) / 2
+      );
+    });
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, mask);
+    numberMask = { tex, size };
+  }
+
+  // Tells the display pass where the clock is and which way its hands point.
+  function useDial(uniforms) {
+    gl.activeTexture(gl.TEXTURE1);
+    updateNumberMask();
+    bindTexture(1, numberMask.tex);
+    gl.uniform1i(uniforms.uNumbers, 1);
+
+    // Measured every frame because the clock shrinks a little while pressed.
+    const face = clockFace.getBoundingClientRect();
+    const page = canvas.getBoundingClientRect();
+    gl.uniform2f(uniforms.uPage, page.width, page.height);
+    gl.uniform3f(
+      uniforms.uDial,
+      face.left + face.width / 2 - page.left,
+      page.bottom - (face.top + face.height / 2),
+      face.width / 2
+    );
+    const { hour, minute, second, open, wisp } = window.DackdelHands;
+    gl.uniform1f(uniforms.uOpen, open);
+    // Fades out and back in during the first and last tenth of the number's turn.
+    const time = wisp ? (performance.now() - wisp.start) / wisp.time : 0;
+    const angle = ((wisp?.angle ?? 0) * Math.PI) / 180;
+    gl.uniform3f(
+      uniforms.uWisp,
+      Math.sin(angle),
+      Math.cos(angle),
+      Math.min(Math.max(Math.min(time, 1 - time) * 10, 0), 1)
+    );
+    gl.uniform2fv(
+      uniforms["uHands[0]"],
+      [hour, minute, second].flatMap((deg) => {
+        const a = (deg * Math.PI) / 180;
+        return [Math.sin(a), Math.cos(a)];
+      })
+    );
+  }
+
   function sizeCanvas() {
     // Run sim + display at CSS pixel resolution (dpr 1): particles move one
     // texel per frame, so this keeps rain speed consistent and cost down.
@@ -554,7 +717,7 @@ void main()
     }
 
     gl = canvas.getContext("webgl2", {
-      alpha: false,
+      alpha: true,
       antialias: false,
       depth: false,
       stencil: false,
@@ -572,6 +735,10 @@ void main()
       return false;
     }
 
+    clockFace = document.querySelector(".glass-clock-face");
+    // Draw the numbers again if their font arrives late.
+    document.fonts?.load("500 16px Inter").then(releaseNumberMask, () => {});
+
     window.addEventListener("resize", () => {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
@@ -583,6 +750,14 @@ void main()
       }, 200);
     });
 
+    // The clock restarts its loop when the tab is shown again. Get back in line
+    // behind it, so each frame uses the hands' new angles.
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden || rafId == null) return;
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(render);
+    });
+
     // Phones can take the GPU away from a background tab. Rebuild when it
     // comes back, and carry on if the rain was on.
     canvas.addEventListener("webglcontextlost", (event) => {
@@ -590,6 +765,7 @@ void main()
       stop();
     });
     canvas.addEventListener("webglcontextrestored", () => {
+      numberMask = null;
       failed = !buildPrograms();
       if (!failed && document.body.classList.contains("shader-on")) start();
     });
@@ -668,7 +844,15 @@ void main()
     gl.uniform1i(uniforms.uParticles, 0);
     gl.uniform2f(uniforms.iResolution, w, h);
     gl.uniform1f(uniforms.iTime, t);
+    useDial(uniforms);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Dim the hands and numbers (style.css) as the rain falls past them. New
+    // rain always starts at frame 0, so after a resize they start out white too.
+    const fallen = Math.min(frame / (1.5 * h), 1);
+    if (frame % 10 === 0 && frame < 1.5 * h + 10) {
+      clockFace.style.setProperty("--rain", (fallen * fallen).toFixed(4));
+    }
 
     readIdx = 1 - readIdx;
     frame++;

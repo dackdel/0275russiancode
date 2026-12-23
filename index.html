@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dackdel Movement</title>
   <link rel="stylesheet" href="style.css">
+  <script>
+    // First visit: hide the clock until intro.js draws it.
+    try {
+      if (!localStorage.getItem("intro")) document.documentElement.classList.add("intro");
+    } catch (e) { /* storage is blocked: no intro */ }
+  </script>
 </head>
 <body>
   <!-- Rain shader background (toggled by the leaf button) -->
@@ -15,6 +21,12 @@
       <pattern id="dottedGrid" width="30" height="30" patternUnits="userSpaceOnUse">
         <circle cx="2" cy="2" r="1" fill="rgba(0,0,0,0.15)" />
       </pattern>
+      <!-- Joins the edges of melting letters. script.js sets the amounts:
+           soften, then sharpen again around a new edge. -->
+      <filter id="meld" x="-20%" y="-50%" width="140%" height="200%" color-interpolation-filters="sRGB">
+        <feGaussianBlur stdDeviation="0" />
+        <feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0" />
+      </filter>
     </defs>
     <rect width="100%" height="100%" fill="url(#dottedGrid)" />
   </svg>
@@ -45,7 +57,8 @@
     </svg>
   </button>
 
-  <div class="glass-clock-container">
+  <!-- Not translated: translators replace the text that script.js measures -->
+  <div class="glass-clock-container" translate="no">
     <div class="glass-effect-wrapper">
       <div class="glass-clock-face">
         <!-- Base glossy layer -->
@@ -88,5 +101,6 @@
   <script src="shader.js"></script>
   <script src="sound.js?v=3"></script>
   <script src="script.js"></script>
+  <script src="intro.js" onerror="document.documentElement.classList.remove('intro')"></script>
 </body>
 </html>

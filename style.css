@@ -36,6 +36,7 @@
   --hand-point: calc(var(--hour-length) / var(--phi3));      /* 5.73 */
   --hour-tail: calc(var(--hour-length) / var(--phi4));       /* 3.54 */
   --minute-tail: calc(var(--minute-length) / var(--phi4));   /* 5.73 */
+  --hand-gap: max(1px, calc(var(--minute-width) / var(--phi4))); /* 0.20 */
   --cap-radius: var(--hour-width);                           /* 2.19 */
   --cap-dot-radius: calc(var(--cap-radius) / 2.058171);      /* cap / phi^3/2: 1.06 */
   --second-tail: calc(var(--second-length) / var(--phi3));   /* 10.47 */
@@ -69,6 +70,8 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
+  /* High contrast themes would paint the hands in the background color */
+  forced-color-adjust: none;
   transition: background-color 0.3s ease;
 }
 
@@ -91,8 +94,28 @@ body.dark-mode .glass-reflection-overlay {
 }
 
 body.dark-mode .clock-number {
-  color: rgba(220, 220, 220, 0.9);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --number-ink: rgba(220, 220, 220, 0.9);
+  --number-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+/* With the rain on, the hands and numbers turn into windows: a dim white shape
+   that shader.js draws the rain into. They start out white and dim to #444646
+   while shader.js raises --rain from 0 to 1, because the rain takes a while to
+   fall this far. */
+body.dark-mode.shader-on .clock-hand::after {
+  background-color: rgb(
+    calc(244 - 176 * var(--rain, 0)),
+    calc(246 - 176 * var(--rain, 0)),
+    calc(246 - 176 * var(--rain, 0))
+  );
+}
+
+body.dark-mode.shader-on .clock-number {
+  --number-ink: rgb(
+    calc(198 - 130 * var(--rain, 0)),
+    calc(198 - 128 * var(--rain, 0)),
+    calc(198 - 128 * var(--rain, 0))
+  );
 }
 
 body.dark-mode .dial-markings {
@@ -102,8 +125,9 @@ body.dark-mode .dial-markings {
 body.dark-mode .logo-subtext,
 body.dark-mode .clock-date,
 body.dark-mode .clock-timezone {
-  color: rgba(200, 200, 200, 0.75);
-  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.3);
+  --ink: rgb(200, 200, 200);
+  opacity: 0.75;
+  text-shadow: none;
 }
 
 /* No dotted page pattern in the dark, so the background is pure black. */
@@ -172,13 +196,14 @@ body.dark-mode .dark-mode-toggle .moon-icon {
   transform: rotate(0deg);
 }
 
-/* Rain Shader Background */
+/* Rain Shader Background. It lies on top of the clock (2) and leaves the dial
+   clear, except for the hands and numbers. */
 .shader-bg {
   position: fixed;
   inset: 0;
   width: 100%;
   height: 100%;
-  z-index: 0;
+  z-index: 3;
   display: none;
   pointer-events: none;
 }
@@ -280,7 +305,8 @@ body.dark-mode.shader-on .shader-toggle .leaf-icon {
   width: 100cqi;
   height: 100cqi;
   border-radius: 50%;
-  background-color: rgba(255, 255, 255, 0.03);
+  /* Solid, so the page's dots don't show through: the page's gray, a touch lighter */
+  background-color: rgb(216, 216, 216);
   background-image: linear-gradient(
     -75deg,
     rgba(255, 255, 255, 0.01),
@@ -439,18 +465,18 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
 .mark-minor { stroke-width: 0.32; opacity: 0.6; }
 .mark-fine { stroke-width: 0.2; opacity: 0.4; }
 .mark-circle { stroke-width: 0.12; opacity: 0.4; }
-.mark-inner-major { stroke-width: 0.2; opacity: 0.6; }
-.mark-inner-minor { stroke-width: 0.2; opacity: 0.4; }
 .mark-dots { stroke-width: 0.26; stroke-linecap: round; stroke-dasharray: 0 1; opacity: 0.5; }
 
 .clock-number {
   position: absolute;
   font-size: var(--number-size);
   font-weight: 500;
-  color: var(--hour-number-color);
+  --number-ink: var(--hour-number-color); /* intro.js mixes it with orange */
+  color: var(--number-ink);
   text-align: center;
   transform: translate(-50%, -50%);
-  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.5);
+  --number-shadow: 0 1px 1px rgba(255, 255, 255, 0.5);
+  text-shadow: var(--number-shadow);
   z-index: 15;
   opacity: var(--hour-number-opacity);
   transition: opacity 0.3s ease;
@@ -480,6 +506,9 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   --hand-width: var(--minute-width);
   --hand-tail: var(--minute-tail);
   height: var(--minute-length);
+  /* A thin edge in the dial's color keeps the hands apart when they cross. It
+     lies under the soft shadow and runs from the tail to where the point starts. */
+  box-shadow: 0 var(--hand-tail) 0 var(--hand-gap) rgb(229, 229, 229);
 }
 
 .hour-hand,
@@ -494,6 +523,26 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   position: absolute;
   inset: calc(var(--hand-point) / 2) 30% calc(-1 * var(--hand-tail));
   box-shadow: 0 0 1.43cqi calc(var(--hand-width) / 5) rgba(0, 0, 0, 0.3);
+}
+
+/* On the black dial a shadow barely shows, so there the edge replaces it. */
+body.dark-mode .minute-hand {
+  box-shadow: none;
+}
+
+body.dark-mode .minute-hand::before {
+  inset: calc(-1 * var(--hand-gap));
+  bottom: calc(-1 * (var(--hand-tail) + var(--hand-gap)));
+  box-shadow: none;
+  background-color: #000;
+  clip-path: polygon(
+    calc(50% - var(--hand-gap)) 0,
+    calc(50% + var(--hand-gap)) 0,
+    100% calc(var(--hand-point) + var(--hand-gap)),
+    100% 100%,
+    0 100%,
+    0 calc(var(--hand-point) + var(--hand-gap))
+  );
 }
 
 /* Straight bar with a pencil point and a square tail behind the center */
@@ -517,17 +566,77 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   position: absolute;
   width: calc(2 * var(--cap-radius));
   height: calc(2 * var(--cap-radius));
-  background: radial-gradient(
-    circle closest-side,
-    var(--second-hand-color) calc(var(--cap-dot-radius) - 0.5px),
-    #090b0a calc(var(--cap-dot-radius) + 0.5px)
-  );
+  background: #090b0a;
   border-radius: 50%;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
+  transform-origin: 0 0; /* the middle of the dial, where intro.js grows it from */
   z-index: 17;
   box-shadow: 0 0 0 max(1px, 0.14cqi) #d8dbda;
+}
+
+/* A shape of its own, not a gradient, so its edge stays sharp when zoomed in */
+.clock-center-dot::after {
+  content: "";
+  position: absolute;
+  inset: calc(var(--cap-radius) - var(--cap-dot-radius));
+  border-radius: 50%;
+  background: var(--second-hand-color);
+  scale: var(--dot-scale, 1); /* intro.js */
+}
+
+/* Intro (intro.js). "intro" is set in the page's head on the first visit and
+   hides the clock until it can be drawn; if that never happens it shows anyway. */
+.intro .glass-clock-container {
+  visibility: hidden;
+  animation: show-anyway 0s 4s forwards;
+}
+
+@keyframes show-anyway {
+  to { visibility: visible; }
+}
+
+.drawing .sweep-rotator {
+  visibility: hidden;
+}
+
+.drawing .clock-number {
+  transition: none;
+}
+
+/* Part two of the intro: a number cut into slices, each with its own weight */
+.number-slices {
+  position: absolute;
+  inset: 0;
+  color: var(--number-ink);
+  text-shadow: var(--number-shadow);
+}
+
+.number-slices span {
+  position: absolute;
+  inset: -0.5em;
+  display: grid;
+  place-items: center;
+  /* Neighbors share the pixels they meet in. Adding them up leaves no line. */
+  mix-blend-mode: plus-lighter;
+}
+
+.drawing .glass-clock-face {
+  transition: box-shadow 400ms cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+/* The wrapper is named so this also wins while the clock is pressed */
+.drawing-dial .glass-effect-wrapper .glass-clock-face {
+  box-shadow: none;
+}
+
+.intro .dark-mode-toggle,
+.intro .shader-toggle,
+.drawing-buttons .dark-mode-toggle,
+.drawing-buttons .shader-toggle {
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* Second hand container */
@@ -633,6 +742,36 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   box-shadow: 0 0 1.43cqi 0.29cqi rgba(0, 0, 0, 0.15);
 }
 
+/* The dial's small text. Its transparency is not in the color, because letters
+   that overlap while they melt would add up. */
+.logo-subtext,
+.clock-date,
+.clock-timezone {
+  --ink: rgb(50, 50, 50);
+  color: var(--ink);
+}
+
+/* While a line melts, its letters are drawn one by one on top (script.js) */
+.melding {
+  color: transparent !important;
+  text-shadow: none !important;
+}
+
+.meld-letters {
+  position: absolute;
+  inset: 0;
+  color: var(--ink);
+  letter-spacing: 0;
+  text-indent: 0;
+  filter: url(#meld);
+}
+
+.meld-letters span {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+}
+
 .clock-logo {
   position: absolute;
   width: 100%;
@@ -653,8 +792,9 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   font-weight: 500;
   letter-spacing: 0.2em;
   text-indent: 0.2em; /* balances the space after the last letter */
-  color: rgba(50, 50, 50, 0.7);
-  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.3);
+  position: relative;
+  opacity: 0.7;
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.43);
   text-transform: uppercase;
 }
 
@@ -662,7 +802,7 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   position: absolute;
   font-size: var(--date-size);
   font-weight: 400;
-  color: rgba(50, 50, 50, 0.75);
+  opacity: 0.75;
   text-align: center;
   width: 40cqi;
   height: auto;
@@ -670,7 +810,7 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   top: calc(50cqi + var(--date-radius));
   transform: translateY(-50%);
   left: 30cqi;
-  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.3);
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.4);
   z-index: 15;
   user-select: none;
   pointer-events: none;
@@ -681,9 +821,9 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
 
 .clock-timezone {
   position: absolute;
-  font-size: calc(var(--name-size) * var(--fit, 1)); /* --fit: script.js */
+  font-size: var(--name-size);
   font-weight: 500;
-  color: rgba(50, 50, 50, 0.7);
+  opacity: 0.7;
   text-align: center;
   width: 40cqi;
   height: auto;
@@ -691,7 +831,7 @@ body.dark-mode .clock-hour-marks-accent .clock-number {
   top: calc(50cqi + var(--name-radius));
   transform: translateY(-50%);
   left: 30cqi;
-  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.3);
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.43);
   z-index: 15;
   user-select: none;
   pointer-events: none;

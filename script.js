@@ -3,16 +3,23 @@
 // =========================
 
 const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+const PHI = (1 + Math.sqrt(5)) / 2; // the golden ratio, 1.618
 
 // If you later want to switch modes dynamically, change this back to `let`.
 const secondsMode = "highFreq"; // "smooth" | "tick1" | "tick2" | "highFreq"
 window.DackdelSound?.setMode(secondsMode);
+
+// For shader.js, which lets the rain show through the hands: their angles in
+// degrees, how open they are to it (0 while intro.js draws the clock) and which
+// number is being moved by intro.js, if any.
+const handAngles = (window.DackdelHands = { hour: 0, minute: 0, second: 0, open: 1, wisp: null });
 
 let rafId = null;
 let secondsAngle = 0;
 let lastHourDeg = null;
 let lastMinuteDeg = null;
 let lastSecondsAngle = null;
+let lastDateText = null;
 let transitionsCleared = false;
 
 // DOM references (filled on DOMContentLoaded)
@@ -60,7 +67,7 @@ document.addEventListener("DOMContentLoaded", () => {
 // =========================
 // The dial radius (50) divided by a power of the golden ratio.
 function goldenStep(power) {
-  return 50 / Math.pow((1 + Math.sqrt(5)) / 2, power);
+  return 50 / Math.pow(PHI, power);
 }
 
 function buildDialMarks() {
@@ -92,7 +99,7 @@ function buildDialMarks() {
   }
 }
 
-// Outer ring, inner ring and dotted circle, as one SVG.
+// Outer ring and dotted circle, as one SVG.
 // Units are cqi (dial radius = 50). Sizes step down from the radius by powers
 // of the golden ratio, the same ladder the hands use in style.css.
 function buildDialMarkings() {
@@ -100,7 +107,6 @@ function buildDialMarkings() {
 
   const secondHand = step(0.25);             // 44.33, its length
   const ringOuter  = secondHand + secondHand / 50 * step(5); // 48.33, one arrowhead further out
-  const innerRing  = step(0.75);             // 34.85, outside the date and city
   const dotCircle  = step(1.5);              // 24.29, path of the hour hand's tip
   const longTick   = step(5.5);              // 3.54
   const mediumTick = step(6.5);              // 2.19
@@ -113,15 +119,13 @@ function buildDialMarkings() {
   const line   = (deg, from, to) => `M${point(deg, from)}L${point(deg, to)}`;
   const circle = (r) => `M0 ${-r}A${r} ${r} 0 1 1 0 ${r}A${r} ${r} 0 1 1 0 ${-r}`;
 
-  let major = "", minor = "", fine = "", innerMajor = "", innerMinor = "";
+  let major = "", minor = "", fine = "";
   for (let i = 0; i < 300; i++) {
     const deg = i * 1.2; // five steps per minute
     if (i % 25 === 0) {
-      major      += line(deg, ringOuter, ringOuter - longTick);
-      innerMajor += line(deg, innerRing, innerRing - mediumTick);
+      major += line(deg, ringOuter, ringOuter - longTick);
     } else if (i % 5 === 0) {
-      minor      += line(deg, ringOuter, ringOuter - mediumTick);
-      innerMinor += line(deg, innerRing, innerRing - shortTick);
+      minor += line(deg, ringOuter, ringOuter - mediumTick);
     } else {
       fine += line(deg, ringOuter, ringOuter - shortTick);
     }
@@ -134,12 +138,10 @@ function buildDialMarkings() {
   svg.setAttribute("aria-hidden", "true");
 
   const shapes = {
-    "circle": circle(ringOuter) + circle(innerRing),
+    "circle": circle(ringOuter),
     "fine": fine,
     "minor": minor,
     "major": major,
-    "inner-minor": innerMinor,
-    "inner-major": innerMajor,
     "dots": circle(dotCircle),
   };
   for (const [name, d] of Object.entries(shapes)) {
@@ -180,6 +182,9 @@ function handleVisibilityChange() {
     lastHourDeg = null;
     lastMinuteDeg = null;
     lastSecondsAngle = null;
+    // A tab that loaded in the background still has a frame waiting. Drop it, so
+    // the time and date are written now, before the intro draws them.
+    stopClock();
     startClock();
   }
 }
@@ -251,6 +256,10 @@ function updateClock(force) {
 
   secondsAngle = computeSecondsAngle(seconds, milliseconds);
 
+  handAngles.hour   = hoursDegrees;
+  handAngles.minute = minutesDegrees;
+  handAngles.second = secondsAngle;
+
   if (force || hoursDegrees !== lastHourDeg) {
     hourHand.style.transform = `rotate(${hoursDegrees}deg)`;
     lastHourDeg = hoursDegrees;
@@ -272,9 +281,14 @@ function updateClock(force) {
     lastSecondsAngle = secondsAngle;
   }
 
-  // Date: only set once
-  if (dateDisplay && !dateDisplay.textContent) {
-    dateDisplay.textContent = `${DAYS[now.getDay()]} ${now.getDate()}`;
+  // Date: only written when the day changes. It waits while the intro draws it,
+  // and doesn't melt while the clock is still hidden before the intro.
+  const dateText = `${DAYS[now.getDay()]} ${now.getDate()}`;
+  const { classList } = document.documentElement;
+  if (dateDisplay && dateText !== lastDateText && !classList.contains("drawing")) {
+    if (lastDateText && !classList.contains("intro")) meldDate(lastDateText, dateText);
+    else dateDisplay.textContent = dateText;
+    lastDateText = dateText;
   }
 
   // Timezone: only set once
@@ -282,26 +296,163 @@ function updateClock(force) {
     const tzName = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const city   = tzName.split("/").pop().replace(/_/g, " ");
     timezoneDisplay.textContent = city;
-    fitCityName();
-    // Measure again once Inter has loaded; the fallback font is a different width.
-    document.fonts?.load("500 16px Inter").then(fitCityName, () => {});
     timezoneDisplay.setAttribute("data-initialized", "true");
   }
 }
 
-// Shrink a wide city name so its lower corners clear the inner ring's ticks.
-function fitCityName() {
-  const maxWidth  = 20; // cqi
-  const faceWidth = clockFace.getBoundingClientRect().width;
-  if (!faceWidth) return;
+// =========================
+//  DATE CHANGE
+// =========================
+// A wave of weight runs through the date, left to right like the second hand
+// passing below. Each letter swells on Inter's weight axis until its edges run
+// into its neighbors, and slims down again as the new letter.
+//
+// Every number is a power of the golden ratio, like the dial's sizes.
+const MELD_TIME     = 1000 * PHI;       // ms; each letter takes 1000 of them
+const MELD_WAVE     = PHI ** -2;        // 0.382, share of the time before the last letter starts
+const MELD_PEAK     = PHI ** -2;        // 0.382, a letter swells faster than it slims down
+const MELD_TURN     = [PHI ** -3, PHI ** -1]; // 0.236 to 0.618, old letter becomes new
+const MELD_WEIGHT   = 400 * PHI ** 1.5; // 823 at the top of the wave, from 400 at rest
+const MELD_BLUR     = PHI ** -6;        // 0.056em
+const MELD_CONTRAST = PHI ** 6;         // 17.9, sharpens as much as the blur softens
+const MELD_EDGE     = PHI ** -2;        // 0.382, how solid a spot must be to count as letter
 
-  timezoneDisplay.style.removeProperty("--fit");
-  const text = document.createRange();
-  text.selectNodeContents(timezoneDisplay);
-  const width = (text.getBoundingClientRect().width / faceWidth) * 100;
-  if (width > maxWidth) {
-    timezoneDisplay.style.setProperty("--fit", maxWidth / width);
+const clamp01 = (n) => Math.min(Math.max(n, 0), 1);
+
+// Every new weight makes the browser shape a letter again, which is most of the
+// work in these animations. In steps of 10, about a tenth of a pixel, letters can
+// share those shapes. The weights they have at rest are all such steps.
+function setWeight({ style }, weight) {
+  const step = String(Math.round(weight / 10) * 10);
+  if (style.fontWeight !== step) style.fontWeight = step;
+}
+
+let meldFrame = null;
+
+function meldDate(oldText, newText) {
+  cancelAnimationFrame(meldFrame);
+  dateDisplay.classList.remove("melding");
+  const from = measureDate(oldText);
+  const to   = measureDate(newText); // leaves the new date in place
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+  const meld     = createMeld(dateDisplay, to, from);
+  const fontSize = parseFloat(getComputedStyle(dateDisplay).fontSize);
+  let start = null;
+
+  const draw = (now) => {
+    start ??= now;
+    const time = Math.min((now - start) / MELD_TIME, 1);
+    meld.draw(time);
+    setMelt(time, fontSize);
+    if (time < 1) meldFrame = requestAnimationFrame(draw);
+    else meld.remove();
+  };
+  meldFrame = requestAnimationFrame(draw);
+}
+
+// Puts a date like "Thu 24" on the dial and returns its five letters. A one-digit
+// date gets an empty letter in the middle of its digit, so 9 can split into 10
+// and 31 can close up to 1.
+function measureDate(text) {
+  dateDisplay.textContent = text;
+  const letters = measureLetters(dateDisplay);
+  if (letters.length < 5) {
+    const digit = letters[3];
+    letters.splice(3, 0, { char: "", left: digit.left + digit.width / 2 });
   }
+  return letters;
+}
+
+// ----- Melting letters, shared with intro.js -----
+
+// The letters of a line of text, with their left edge and width in em.
+function measureLetters(line) {
+  const style    = getComputedStyle(line);
+  const fontSize = parseFloat(style.fontSize);
+  const box      = line.getBoundingClientRect();
+  const scale    = box.width / parseFloat(style.width); // the clock shrinks while pressed
+  const range    = document.createRange();
+
+  return [...line.textContent].map((char, i) => {
+    range.setStart(line.firstChild, i);
+    range.setEnd(line.firstChild, i + 1);
+    const rect = range.getBoundingClientRect();
+    const em   = (px) => px / scale / fontSize;
+    return { char, left: em(rect.left - box.left), width: em(rect.width) };
+  }).filter(({ char }) => char !== " ");
+}
+
+// Lays the letters of a line on top of it, ready to melt. They come out of the
+// letters in `from`, or out of nothing in the intro.
+function createMeld(line, to, from) {
+  const stage = document.createElement("div");
+  stage.className = "meld-letters";
+  stage.setAttribute("aria-hidden", "true");
+  const addLetter = (char) => {
+    const el = document.createElement("span");
+    el.textContent = char;
+    stage.appendChild(el);
+    return el;
+  };
+  const letters = to.map(({ char }, i) => ({
+    pair: [addLetter(from ? from[i].char : ""), addLetter(char)],
+  }));
+  line.appendChild(stage);
+  line.classList.add("melding");
+
+  // The middle of each letter before and after, in em. The letters are measured
+  // on their own here, because kerning tightens pairs like AT in the line.
+  const middle = (el, left) => {
+    const style = getComputedStyle(el);
+    return left + parseFloat(style.width) / parseFloat(style.fontSize) / 2;
+  };
+  letters.forEach((letter, i) => {
+    letter.x1 = middle(letter.pair[1], to[i].left);
+    letter.x0 = from ? middle(letter.pair[0], from[i].left) : letter.x1;
+  });
+
+  // Each letter follows sooner than the last: the gaps shrink by the ratio.
+  const delays = letters.map((_, i) => 1 - PHI ** -i);
+  const lastDelay = delays[delays.length - 1] || 1;
+  const weight = Number(getComputedStyle(line).fontWeight);
+
+  return {
+    // time runs from 0 to 1
+    draw(time) {
+      letters.forEach(({ pair, x0, x1 }, i) => {
+        const delay = (delays[i] / lastDelay) * MELD_WAVE;
+        const t     = clamp01((time - delay) / (1 - MELD_WAVE));
+        const phase = t < MELD_PEAK ? t / MELD_PEAK / 2 : 1 - (1 - t) / (1 - MELD_PEAK) / 2;
+        const swell = Math.sin(Math.PI * phase) ** PHI;
+        const turn  = clamp01((t - MELD_TURN[0]) / (MELD_TURN[1] - MELD_TURN[0]));
+        const mix   = turn * turn * (3 - 2 * turn);
+        pair.forEach((el, isNew) => {
+          el.style.left       = `${x0 + (x1 - x0) * mix}em`;
+          setWeight(el, weight + (MELD_WEIGHT - weight) * swell);
+          el.style.opacity    = isNew ? mix : 1 - mix;
+        });
+      });
+    },
+    remove() {
+      stage.remove();
+      line.classList.remove("melding");
+    },
+  };
+}
+
+// Joins the edges of melting letters: blur, then raise the contrast of the alpha
+// so they are sharp again. At time 0 and 1 it leaves the letters as they are.
+function setMelt(time, fontSize) {
+  const melt     = Math.min(PHI * Math.sin(Math.PI * time), 1);
+  const contrast = 1 + (MELD_CONTRAST - 1) * melt;
+  const middle   = 0.5 + (MELD_EDGE - 0.5) * melt;
+  const [blur, edge] = document.getElementById("meld").children;
+  blur.setAttribute("stdDeviation", MELD_BLUR * fontSize * melt);
+  edge.setAttribute(
+    "values",
+    `1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 ${contrast} ${0.5 - contrast * middle}`
+  );
 }
 
 // =========================
@@ -309,7 +460,10 @@ function fitCityName() {
 // =========================
 function initDarkMode() {
   const toggle = document.getElementById("dark-mode-toggle");
-  const saved  = localStorage.getItem("theme");
+  let saved = null;
+  try {
+    saved = localStorage.getItem("theme");
+  } catch (e) { /* storage is blocked: start in light mode */ }
 
   if (saved === "dark") {
     document.body.classList.add("dark-mode");
@@ -323,5 +477,7 @@ function initDarkMode() {
 function handleDarkModeToggle() {
   document.body.classList.toggle("dark-mode");
   const theme = document.body.classList.contains("dark-mode") ? "dark" : "light";
-  localStorage.setItem("theme", theme);
+  try {
+    localStorage.setItem("theme", theme);
+  } catch (e) { /* storage is blocked: not remembered */ }
 }
