@@ -47,7 +47,6 @@
     minute:  [MINUTE, HOUR],             // 2618 to  3618
     hour:    [HOUR, LANDED],             // 3618 to  4236
     buttons: [LANDED - at(-2), LANDED],  // 3854 to  4236, style.css fades them in
-    rain:    [LANDED, LANDED + at(-3)],  // 4236 to  4472, the hands open to the rain
     city:    [CITY, CITY + MELD_TIME],   // 4236 to  5854, the lines of text melt into place
     date:    [DATE, DATE + MELD_TIME],   // 4854 to  6472
     name:    [NAME, DRAWN],              // 5472 to  7090
@@ -74,20 +73,31 @@
       : 1 - (1 - peak) * ((1 - p) / (1 - peak)) ** PHI;
   }
 
-  // Calls draw(ms) every frame. There is one animation at a time: a new one takes
-  // the place of the one before.
-  let frame = null;
+  // Calls draw(ms) every frame, right after the clock has moved. There is one
+  // animation at a time: a new one takes the place of the one before.
   function play(duration, draw) {
-    cancelAnimationFrame(frame);
     let start = null;
-    const step = (now) => {
+    onClockFrame = (now) => {
       start ??= now;
       const ms = Math.min(now - start, duration);
-      if (ms < duration) frame = requestAnimationFrame(step);
+      if (ms === duration) onClockFrame = null;
       draw(ms);
     };
     draw(0);
-    frame = requestAnimationFrame(step);
+  }
+
+  // Turns a hand away from the time, in degrees, and sizes it, from 0 to 1.
+  function poseHand(name, turn = 0, size = 1) {
+    const elements = {
+      second: [secondHandContainer, secondHandShadow],
+      minute: [minuteHand],
+      hour:   [hourHand],
+    }[name];
+    Object.assign(handPoses[name], { turn, size });
+    for (const { style } of elements) {
+      style.rotate = turn ? `${turn}deg` : "";
+      style.scale  = size < 1 ? size : "";
+    }
   }
 
   function playIntro() {
@@ -97,11 +107,7 @@
 
     const cap   = clockFace.querySelector(".clock-center-dot");
     const marks = clockFace.querySelector(".dial-markings");
-    const hands = {
-      second: [secondHandContainer, secondHandShadow],
-      minute: [minuteHand],
-      hour:   [hourHand],
-    };
+    const hands = ["second", "minute", "hour"];
     const numbers = [...hourMarksContainer.querySelectorAll(".clock-number")].map((el, i) => ({
       el,
       angle: i * 30,
@@ -123,8 +129,6 @@
       };
       const eased = (part) => goldenEase(linear(part));
 
-      handAngles.open = eased("rain");
-
       if (ms >= DRAWN) {
         if (root.classList.contains("drawing")) cleanUp();
         const lap = 12 * linear("wisp");
@@ -142,11 +146,8 @@
       clockFace.style.clipPath = dialGrows ? `circle(${50 * eased("dial")}%)` : "";
 
       // A hand grows where it belongs and makes one turn, back to the live time.
-      for (const [part, elements] of Object.entries(hands)) {
-        for (const { style } of elements) {
-          style.scale  = goldenEase(clamp01(linear(part) / PHI ** -3));
-          style.rotate = `${360 * (1 - eased(part))}deg`;
-        }
+      for (const hand of hands) {
+        poseHand(hand, 360 * (1 - eased(hand)), goldenEase(clamp01(linear(hand) / PHI ** -3)));
       }
 
       // The marks and numbers appear where the second hand has been. The clock
@@ -184,9 +185,10 @@
 
     // The clock is complete: nothing of the drawing stays behind.
     function cleanUp() {
-      const drawn = [clockFace, cap, marks, ...Object.values(hands).flat(), ...numbers.map(({ el }) => el)];
+      hands.forEach((hand) => poseHand(hand));
+      const drawn = [clockFace, cap, marks, ...numbers.map(({ el }) => el)];
       for (const { style } of drawn) {
-        for (const property of ["scale", "rotate", "clip-path", "opacity", "color", "font-weight", "--dot-scale"]) {
+        for (const property of ["scale", "clip-path", "opacity", "color", "font-weight", "--dot-scale"]) {
           style.removeProperty(property);
         }
       }
@@ -284,8 +286,8 @@
   function swingHands() {
     play(SWING_TIME, (ms) => {
       const behind = 360 * (1 - goldenEase(ms / SWING_TIME));
-      hourHand.style.rotate   = behind ? `${behind * PHI ** -4}deg` : ""; // from 53
-      minuteHand.style.rotate = behind ? `${behind * PHI ** -3}deg` : ""; // from 85
+      poseHand("hour", behind * PHI ** -4);   // from 53
+      poseHand("minute", behind * PHI ** -3); // from 85
     });
   }
 
@@ -295,6 +297,12 @@
       document.fonts.load("500 16px Inter").catch(() => {}),
       new Promise((resolve) => setTimeout(resolve, at(0))),
     ]);
+    // The page was so slow that style.css shows the clock already. Don't wipe it: the
+    // intro plays on the next visit.
+    if (getComputedStyle(clockFace).visibility === "visible") {
+      root.classList.remove("intro");
+      return;
+    }
     // A tab opened in the background waits until someone is looking.
     if (document.hidden) {
       await new Promise((resolve) => {

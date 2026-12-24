@@ -365,8 +365,8 @@ uniform sampler2D uPicture;
 uniform vec2 iResolution;
 uniform vec2 uPage;         // size of the canvas on the page, in CSS pixels
 uniform vec3 uDial;         // center and radius on the page
-uniform vec2 uHands[3];     // directions of the hour, minute and second hand
-uniform float uOpen;        // 0 keeps the rain out of the hands
+uniform vec2 uHands[3];     // directions of the hour, minute and second hand, divided by
+                            // their sizes: a longer direction makes a smaller hand
 
 out vec4 fragColor;
 
@@ -431,7 +431,7 @@ void main()
     // Not fragCoord: while the window is resized, the old picture is stretched.
     vec2 p = (uv*uPage-uDial.xy)/px;
     float outside = cover(length(p)-50.0);
-    float window = outside < 1.0 ? uOpen*dialWindow(p) : 0.0;
+    float window = outside < 1.0 ? dialWindow(p) : 0.0;
     float shown = max(outside, window);
     if (shown == 0.0) { fragColor = vec4(0.0); return; }
 
@@ -670,13 +670,13 @@ void main()
       page.bottom - (face.top + face.height / 2),
       face.width / 2
     );
-    const { hour, minute, second, open } = window.DackdelHands;
-    gl.uniform1f(uniforms.uOpen, open);
+    const { hour, minute, second } = window.DackdelHands;
     gl.uniform2fv(
       uniforms["uHands[0]"],
-      [hour, minute, second].flatMap((deg) => {
-        const a = (deg * Math.PI) / 180;
-        return [Math.sin(a), Math.cos(a)];
+      [hour, minute, second].flatMap(({ angle, turn, size }) => {
+        const a = ((angle + turn) * Math.PI) / 180;
+        const s = Math.max(size, 0.001); // this small, it is hidden under the center cap
+        return [Math.sin(a) / s, Math.cos(a) / s];
       })
     );
   }
@@ -773,7 +773,8 @@ void main()
     const due = passed + stepsOwed;
     // At most two, so a slow device gets slower rain and not more work per frame.
     const steps = Math.min(Math.round(due), 2);
-    if (steps < 1) return; // a fast screen: the last picture stays
+    // A fast screen: the rain waits, but the hands may have moved on.
+    if (steps < 1) return display();
     stepsOwed = Math.min(due - steps, 0.5);
     // Clamp dt so tab switches don't blow up the gravity mix.
     const dt = Math.min(Math.max((now - lastTime) / steps, 0.001), 0.05);

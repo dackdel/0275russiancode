@@ -8,11 +8,16 @@ const PHI = (1 + Math.sqrt(5)) / 2; // the golden ratio, 1.618
 // If you later want to switch modes dynamically, change this back to `let`.
 const secondsMode = "highFreq"; // "smooth" | "tick1" | "tick2" | "highFreq"
 
-// For shader.js, which lets the rain show through the hands: their angles in
-// degrees, and how open they are to it (0 while intro.js draws the clock).
-const handAngles = (window.DackdelHands = { hour: 0, minute: 0, second: 0, open: 1 });
+// Where the hands are, for shader.js, which lets the rain show through them. The
+// angle is the time, in degrees. intro.js adds a turn to it and a size below 1.
+const handPoses = (window.DackdelHands = {
+  hour:   { angle: 0, turn: 0, size: 1 },
+  minute: { angle: 0, turn: 0, size: 1 },
+  second: { angle: 0, turn: 0, size: 1 },
+});
 
 let rafId = null;
+let onClockFrame = null; // intro.js moves the hands here, before shader.js draws the rain
 let secondsAngle = 0;
 let lastHourDeg = null;
 let lastMinuteDeg = null;
@@ -187,12 +192,13 @@ function handleVisibilityChange() {
   }
 }
 
-function clockFrame() {
+function clockFrame(now) {
   rafId = null;
   if (document.hidden) return;
 
-  updateClock(false);
   rafId = requestAnimationFrame(clockFrame);
+  updateClock(false);
+  onClockFrame?.(now);
 }
 
 function ensureTransitionsOff() {
@@ -254,9 +260,9 @@ function updateClock(force) {
 
   secondsAngle = computeSecondsAngle(seconds, milliseconds);
 
-  handAngles.hour   = hoursDegrees;
-  handAngles.minute = minutesDegrees;
-  handAngles.second = secondsAngle;
+  handPoses.hour.angle   = hoursDegrees;
+  handPoses.minute.angle = minutesDegrees;
+  handPoses.second.angle = secondsAngle;
 
   if (force || hoursDegrees !== lastHourDeg) {
     hourHand.style.transform = `rotate(${hoursDegrees}deg)`;
