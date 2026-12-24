@@ -98,7 +98,7 @@ body.dark-mode .clock-number {
   --number-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 
-/* With the rain on, the hands and numbers turn into windows: a dim white shape
+/* With the rain on, the hour and minute hand turn into windows: a dim white shape
    that shader.js draws the rain into. They start out white and dim to #444646
    while shader.js raises --rain from 0 to 1, because the rain takes a while to
    fall this far. */
@@ -107,14 +107,6 @@ body.dark-mode.shader-on .clock-hand::after {
     calc(244 - 176 * var(--rain, 0)),
     calc(246 - 176 * var(--rain, 0)),
     calc(246 - 176 * var(--rain, 0))
-  );
-}
-
-body.dark-mode.shader-on .clock-number {
-  --number-ink: rgb(
-    calc(198 - 130 * var(--rain, 0)),
-    calc(198 - 128 * var(--rain, 0)),
-    calc(198 - 128 * var(--rain, 0))
   );
 }
 
@@ -197,7 +189,7 @@ body.dark-mode .dark-mode-toggle .moon-icon {
 }
 
 /* Rain Shader Background. It lies on top of the clock (2) and leaves the dial
-   clear, except for the hands and numbers. */
+   clear, except for the hour and minute hand. */
 .shader-bg {
   position: fixed;
   inset: 0;

@@ -10,9 +10,8 @@ const secondsMode = "highFreq"; // "smooth" | "tick1" | "tick2" | "highFreq"
 window.DackdelSound?.setMode(secondsMode);
 
 // For shader.js, which lets the rain show through the hands: their angles in
-// degrees, how open they are to it (0 while intro.js draws the clock) and which
-// number is being moved by intro.js, if any.
-const handAngles = (window.DackdelHands = { hour: 0, minute: 0, second: 0, open: 1, wisp: null });
+// degrees, and how open they are to it (0 while intro.js draws the clock).
+const handAngles = (window.DackdelHands = { hour: 0, minute: 0, second: 0, open: 1 });
 
 let rafId = null;
 let secondsAngle = 0;

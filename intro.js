@@ -190,7 +190,6 @@
     wisp.parentElement.classList.remove("melding");
     wisp.remove();
     wisp = null;
-    handAngles.wisp = null;
   }
 
   // `angle` is the number's place on the dial, in degrees clockwise from 12.
@@ -244,8 +243,6 @@
       el.appendChild(stage);
       wisp = stage;
       const start = performance.now();
-      // The rain stays out of this number, it would fill its usual shape.
-      handAngles.wisp = { angle: place * 30, start, time: WISP_TIME };
 
       const slices = [...stage.children];
       await new Promise((resolve) => {
