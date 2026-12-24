@@ -1,7 +1,8 @@
 // =========================
 //  CHIMES
 //  A soft bell every five minutes and a low one on the hour, made from pure sine
-//  tones. No samples.
+//  tones. No samples. Browsers allow sound only after a click, so the first click
+//  anywhere on the page turns the bells on, silently.
 //
 //  Pitches, volumes and times are powers of the golden ratio. Pitches are steps
 //  up or down from 1000 Hz. A bell is three tones, each two steps above the last,
@@ -31,16 +32,12 @@
   const SWELL        = PHI;         // vibrations until a tone is at its loudest
   const GONE         = PHI ** -19;  // 79 dB down
   const STRENGTH     = PHI ** -6;   // 0.056, how much one strike differs from the next
-  const VOLUME       = PHI ** -2;   // 0.382, leaves room for bells that overlap
-  const PREVIEW_GAP  = PHI ** -0.5; // s, 0.786 between the two bells
-  const PREVIEW_REST = 1000 * PHI;  // ms before a click plays them again
+  const VOLUME       = PHI ** -2;   // 0.382
 
   let ctx = null;
   let master = null;
-  let armed = false;
   let timer = null;
   let scheduledMark = null;
-  let suppressUntil = 0;
 
   function openMaster() {
     master = ctx.createGain();
@@ -81,15 +78,6 @@
     }
   }
 
-  function playPreview() {
-    if (!ctx || Date.now() < suppressUntil) return;
-    const t = ctx.currentTime + 0.05;
-    strike(t, FIVE_MINUTES);
-    strike(t + PREVIEW_GAP, HOUR);
-    suppressUntil = Date.now() + PREVIEW_REST;
-    scheduledMark = null;
-  }
-
   function fiveMinuteMark(now) {
     const date = new Date(now);
     const minutes = date.getMinutes();
@@ -106,11 +94,6 @@
     if (!ctx || ctx.state !== "running") return;
 
     const now = Date.now();
-    if (now < suppressUntil) {
-      scheduledMark = null;
-      return;
-    }
-
     const mark = fiveMinuteMark(now);
     if (scheduledMark === mark || mark - now > 200) return;
 
@@ -122,10 +105,10 @@
   }
 
   function start() {
-    if (timer != null || !armed) return;
+    if (timer != null || !ctx) return;
     const loop = () => {
       timer = null;
-      if (!armed || document.hidden) return;
+      if (document.hidden) return;
       scheduleAhead();
       timer = setTimeout(loop, 40);
     };
@@ -145,25 +128,9 @@
     openMaster();
   }
 
-  function onPointerDown(event) {
-    if (!ensure()) return;
-    const target = event.target;
-    const onFace = target instanceof Element && target.closest(".glass-clock-face");
-    if (!armed) {
-      armed = true;
-      playPreview();
-      start();
-      return;
-    }
-    // Bells for a clock that stands still would pile up and all sound at once.
-    if (onFace && ctx.state === "running") playPreview();
-  }
-
-  document.addEventListener("pointerdown", onPointerDown, true);
-  // A touch only gives permission to play sound once it ends in a click.
-  document.addEventListener("click", () => { if (ctx) ensure(); }, true);
+  document.addEventListener("click", () => { if (ensure()) start(); }, true);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stop();
-    else if (armed) start();
+    else start();
   });
 })();
