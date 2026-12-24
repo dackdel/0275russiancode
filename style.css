@@ -168,16 +168,17 @@ body.dark-mode svg pattern circle {
   transition: all var(--time-short) var(--golden-ease);
 }
 
-.dark-mode-toggle .sun-icon {
-  position: absolute;
-  opacity: 1;
-  color: #f59e0b;
-}
-
+/* The icon shows the mode a click switches to: moon in light, sun in dark. */
 .dark-mode-toggle .moon-icon {
   position: absolute;
-  opacity: 0;
+  opacity: 1;
   color: #6366f1;
+}
+
+.dark-mode-toggle .sun-icon {
+  position: absolute;
+  opacity: 0;
+  color: #f59e0b;
 }
 
 body.dark-mode .dark-mode-toggle {
@@ -185,12 +186,12 @@ body.dark-mode .dark-mode-toggle {
   border-color: rgba(255, 255, 255, 0.1);
 }
 
-body.dark-mode .dark-mode-toggle .sun-icon {
+body.dark-mode .dark-mode-toggle .moon-icon {
   opacity: 0;
   transform: rotate(180deg);
 }
 
-body.dark-mode .dark-mode-toggle .moon-icon {
+body.dark-mode .dark-mode-toggle .sun-icon {
   opacity: 1;
   transform: rotate(0deg);
 }
