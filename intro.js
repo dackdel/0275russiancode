@@ -2,11 +2,14 @@
 //  INTRO
 //  On the first visit the second hand draws the clock: it makes one turn, and
 //  whatever it passes appears behind it. Then the minute hand makes a turn, then
-//  the hour hand. Once the clock is complete, a wisp runs along the edges of the
-//  numbers, one after another, the way the clock turns.
+//  the hour hand. After that the city, the date and the name melt into place. Once
+//  the clock is complete, a wisp runs along the edges of the numbers, one after
+//  another, the way the clock turns.
 //
 //  Later visits only swing the hands to the time. Press and hold the clock to see
 //  the intro again.
+//
+//  TIMELINE says when everything happens, and playIntro() draws all of it.
 //
 //  The clock runs underneath all the time. The intro only adds to it, with the
 //  CSS `rotate` and `scale` properties on top of the hands' own transforms, so
@@ -16,24 +19,52 @@
 (function () {
   "use strict";
 
-  // Every moment is a power of the golden ratio, in ms:
-  // -3: 236, -2: 382, -1: 618, 0: 1000, 1: 1618, 2: 2618
+  // Every length but the wisp's is a power of the golden ratio, in ms:
+  // -3: 236, -2: 382, -1: 618, 0: 1000, 1: 1618, 2: 2618, 3: 4236
   const at = (power) => 1000 * PHI ** power;
 
-  // The hands come one after another, each with a whole turn.
-  const SECOND_START = at(-2);
-  const SECOND_END   = SECOND_START + at(0); // 1382
-  const MINUTE_END   = SECOND_END + at(-1);  // 2000
-  const INTRO_END    = MINUTE_END + at(-1);  // 2618, the hour hand is in place
-  const TEXT_START   = INTRO_END - MELD_TIME; // 1000
-  const NUMBER_TIME  = at(-1);
-  const NUMBER_TINT  = PHI ** -4; // 0.146, share of orange in a number the second hand passes
-  const WISP_TIME    = at(4.5) / 12; // 727 per number, 8.7 seconds for the lap
-  const HOLD_TIME    = at(0);
-  const STORAGE_KEY  = "intro";
+  // The hands come one after another, each with a whole turn. Each turn is shorter
+  // than the one before by the ratio: 1618, 1000, 618.
+  const SECOND = at(0);           // the dial is open
+  const MINUTE = SECOND + at(1);  // at(2)
+  const HOUR   = MINUTE + at(0);
+  const LANDED = HOUR + at(-1);   // at(3), the hour hand is in place
+
+  // Then the lines of text. The first letter of a line shows up together with the
+  // last letter of the line before, while that one is still slimming down.
+  const CITY  = LANDED;
+  const DATE  = CITY + at(-1);
+  const NAME  = DATE + at(-1);
+  const DRAWN = NAME + MELD_TIME; // the clock is complete
+
+  // From when to when, in ms since the start
+  const TIMELINE = {
+    cap:     [0, at(-1)],                //    0 to   618, an orange ball grows
+    dial:    [0, at(0)],                 //    0 to  1000, the dial grows out from under it,
+                                         //    then style.css fades in its shadow until 1382
+    dot:     [at(-2), at(0)],            //  382 to  1000, the ball shrinks to the dot in the cap
+    second:  [SECOND, MINUTE],           // 1000 to  2618, the second hand draws marks and numbers
+    minute:  [MINUTE, HOUR],             // 2618 to  3618
+    hour:    [HOUR, LANDED],             // 3618 to  4236
+    buttons: [LANDED - at(-2), LANDED],  // 3854 to  4236, style.css fades them in
+    rain:    [LANDED, LANDED + at(-3)],  // 4236 to  4472, the hands open to the rain
+    city:    [CITY, CITY + MELD_TIME],   // 4236 to  5854, the lines of text melt into place
+    date:    [DATE, DATE + MELD_TIME],   // 4854 to  6472
+    name:    [NAME, DRAWN],              // 5472 to  7090
+    wisp:    [DRAWN, DRAWN * PHI],       // 7090 to 11472, one lap, 365 per number. The clock
+                                         //    is complete at 61.8% of the whole
+  };
+
+  const NUMBER_TIME = at(-1);    // a number takes this long to appear
+  const NUMBER_TINT = PHI ** -4; // 0.146, share of orange in a number the second hand passes
+  const SWING_TIME  = at(-1);
+  const HOLD_TIME   = at(0);
+  const SLICES      = 24;        // the wisp cuts a number into these
+  const STORAGE_KEY = "intro";
 
   const root = document.documentElement;
-  let frame = null;
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const wantsLessMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // Speeds up until 38.2% of the way, then slows down for the rest.
   function goldenEase(p) {
@@ -43,35 +74,125 @@
       : 1 - (1 - peak) * ((1 - p) / (1 - peak)) ** PHI;
   }
 
-  const during = (ms, from, to) => goldenEase(clamp01((ms - from) / (to - from)));
-  const lerp   = (a, b, t) => a + (b - a) * t;
-
-  const wantsLessMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  function run(duration, draw, finish) {
+  // Calls draw(ms) every frame. There is one animation at a time: a new one takes
+  // the place of the one before.
+  let frame = null;
+  function play(duration, draw) {
+    cancelAnimationFrame(frame);
     let start = null;
     const step = (now) => {
       start ??= now;
-      if (now - start >= duration) {
-        frame = null;
-        finish();
-        return;
-      }
-      draw(now - start);
-      frame = requestAnimationFrame(step);
+      const ms = Math.min(now - start, duration);
+      if (ms < duration) frame = requestAnimationFrame(step);
+      draw(ms);
     };
     draw(0);
     frame = requestAnimationFrame(step);
   }
 
-  // A hand grows where it belongs and makes one turn, back to the live time.
-  function sweep(parts, ms, from, to) {
-    const turn = during(ms, from, to);
-    for (const { style } of parts) {
-      style.scale  = during(ms, from, lerp(from, to, PHI ** -3));
-      style.rotate = `${360 * (1 - turn)}deg`;
+  function playIntro() {
+    moveWisp(null);
+    root.classList.remove("intro");
+    root.classList.add("drawing", "drawing-dial", "drawing-numbers", "drawing-buttons");
+
+    const cap   = clockFace.querySelector(".clock-center-dot");
+    const marks = clockFace.querySelector(".dial-markings");
+    const hands = {
+      second: [secondHandContainer, secondHandShadow],
+      minute: [minuteHand],
+      hour:   [hourHand],
+    };
+    const numbers = [...hourMarksContainer.querySelectorAll(".clock-number")].map((el, i) => ({
+      el,
+      angle: i * 30,
+      weight: Number(getComputedStyle(el).fontWeight),
+      start: null, // when the second hand passes it
+    }));
+    const melds = Object.entries({
+      city: timezoneDisplay,
+      date: dateDisplay,
+      name: clockFace.querySelector(".logo-subtext"),
+    }).map(([part, line]) => ({ part, meld: createMeld(line, measureLetters(line)) }));
+    let sweepFrom = null; // where the second hand was when it set off
+
+    play(TIMELINE.wisp[1], (ms) => {
+      // How far along a part of the timeline is, from 0 to 1
+      const linear = (part) => {
+        const [from, to] = TIMELINE[part];
+        return clamp01((ms - from) / (to - from));
+      };
+      const eased = (part) => goldenEase(linear(part));
+
+      handAngles.open = eased("rain");
+
+      if (ms >= DRAWN) {
+        if (root.classList.contains("drawing")) cleanUp();
+        const lap = 12 * linear("wisp");
+        // The numbers stand clockwise as 12, 11, 10; the wisp goes 12, 1, 2.
+        moveWisp(lap > 0 && lap < 12 ? (12 - Math.floor(lap)) % 12 : null);
+        drawWisp(lap % 1);
+        return;
+      }
+
+      cap.style.scale = eased("cap");
+      cap.style.setProperty("--dot-scale", lerp(PHI ** 1.5, 1, eased("dot")));
+
+      const dialGrows = linear("dial") < 1;
+      root.classList.toggle("drawing-dial", dialGrows);
+      clockFace.style.clipPath = dialGrows ? `circle(${50 * eased("dial")}%)` : "";
+
+      // A hand grows where it belongs and makes one turn, back to the live time.
+      for (const [part, elements] of Object.entries(hands)) {
+        for (const { style } of elements) {
+          style.scale  = goldenEase(clamp01(linear(part) / PHI ** -3));
+          style.rotate = `${360 * (1 - eased(part))}deg`;
+        }
+      }
+
+      // The marks and numbers appear where the second hand has been. The clock
+      // itself also moves on, by 6 degrees per second.
+      if (ms >= SECOND) sweepFrom ??= secondsAngle;
+      const swept = sweepFrom == null
+        ? 0
+        : Math.min(360 * eased("second") + (6 * (ms - SECOND)) / 1000, 360);
+      marks.style.clipPath = wedge((sweepFrom ?? 0) - swept, swept);
+
+      // A number grows from a hairline, with a hint of orange, and stops at its own
+      // weight. It never gets bolder than that.
+      for (const number of numbers) {
+        if (sweepFrom != null) {
+          const distance = (((sweepFrom - number.angle) % 360) + 360) % 360;
+          if (swept >= distance - 4) number.start ??= ms;
+        }
+        const t    = number.start == null ? 0 : clamp01((ms - number.start) / NUMBER_TIME);
+        const tint = 100 * NUMBER_TINT * (1 - goldenEase(t));
+        setWeight(number.el, lerp(100, number.weight, goldenEase(t)));
+        number.el.style.opacity = goldenEase(clamp01(t / PHI ** -3));
+        number.el.style.color   =
+          `color-mix(in srgb, var(--second-hand-color) ${tint}%, var(--number-ink))`;
+      }
+
+      // The lines of text appear like a date change does.
+      for (const { part, meld } of melds) {
+        if (linear(part) < 1) meld.draw(linear(part));
+        else meld.remove();
+      }
+
+      root.classList.toggle("drawing-numbers", ms < LANDED);
+      root.classList.toggle("drawing-buttons", linear("buttons") === 0);
+    });
+
+    // The clock is complete: nothing of the drawing stays behind.
+    function cleanUp() {
+      const drawn = [clockFace, cap, marks, ...Object.values(hands).flat(), ...numbers.map(({ el }) => el)];
+      for (const { style } of drawn) {
+        for (const property of ["scale", "rotate", "clip-path", "opacity", "color", "font-weight", "--dot-scale"]) {
+          style.removeProperty(property);
+        }
+      }
+      melds.forEach(({ meld }) => meld.remove());
+      root.classList.remove("drawing", "drawing-dial", "drawing-numbers", "drawing-buttons");
     }
-    return turn;
   }
 
   // The part of the dial from one angle to another, clockwise.
@@ -85,111 +206,48 @@
     return `polygon(${points.join(", ")})`;
   }
 
-  function playIntro() {
-    stopWisp();
-    const cap         = clockFace.querySelector(".clock-center-dot");
-    const marks       = clockFace.querySelector(".dial-markings");
-    const secondParts = [secondHandContainer, secondHandShadow];
-
-    const numbers = [...hourMarksContainer.querySelectorAll(".clock-number")].map((el, i) => ({
-      el,
-      angle: i * 30,
-      weight: Number(getComputedStyle(el).fontWeight),
-      start: null,
-    }));
-
-    const lines    = [clockFace.querySelector(".logo-subtext"), dateDisplay, timezoneDisplay];
-    const melds    = lines.map((line) => createMeld(line, measureLetters(line)));
-    const fontSize = parseFloat(getComputedStyle(dateDisplay).fontSize);
-
-    let sweepFrom = null; // where the second hand was when it set off
-
-    // A number grows from a hairline, with a hint of orange, and stops at its own
-    // weight. It never gets bolder than that.
-    function drawNumber(number, ms) {
-      const t = number.start == null ? 0 : clamp01((ms - number.start) / NUMBER_TIME);
-      setWeight(number.el, lerp(100, number.weight, goldenEase(t)));
-      number.el.style.opacity    = clamp01(t / PHI ** -3);
-      number.el.style.color      =
-        `color-mix(in srgb, var(--second-hand-color) ${100 * NUMBER_TINT * (1 - goldenEase(t))}%, var(--number-ink))`;
-    }
-
-    function draw(ms) {
-      // An orange ball grows, and shrinks to the dot in the middle of the cap.
-      cap.style.scale = during(ms, 0, at(-2));
-      cap.style.setProperty("--dot-scale", lerp(PHI ** 1.5, 1, during(ms, at(-3), at(-1))));
-
-      // The dial grows out from under it.
-      root.classList.toggle("drawing-dial", ms < at(-1));
-      clockFace.style.clipPath = ms < at(-1) ? `circle(${50 * during(ms, 0, at(-1))}%)` : "";
-
-      // One hand after another.
-      const turn = sweep(secondParts, ms, SECOND_START, SECOND_END);
-      sweep([minuteHand], ms, SECOND_END, MINUTE_END);
-      sweep([hourHand], ms, MINUTE_END, INTRO_END);
-
-      // The second hand draws the dial.
-      if (sweepFrom == null && ms >= SECOND_START) sweepFrom = secondsAngle;
-
-      let swept = 0;
-      if (sweepFrom != null) {
-        // The clock itself also moves on, by 6 degrees per second.
-        swept = Math.min(360 * turn + (6 * (ms - SECOND_START)) / 1000, 360);
-        for (const number of numbers) {
-          const distance = (((sweepFrom - number.angle) % 360) + 360) % 360;
-          if (number.start == null && swept >= distance - 4) number.start = ms;
-        }
-      }
-      marks.style.clipPath = wedge((sweepFrom ?? 0) - swept, swept);
-      numbers.forEach((number) => drawNumber(number, ms));
-
-      // The name, date and city appear like a date change does.
-      const textTime = clamp01((ms - TEXT_START) / MELD_TIME);
-      melds.forEach((meld) => meld.draw(textTime));
-      setMelt(textTime, fontSize);
-
-      handAngles.open = 0;
-      root.classList.toggle("drawing-buttons", ms < INTRO_END - at(-2));
-    }
-
-    function finish() {
-      const drawn = [clockFace, cap, marks, hourHand, minuteHand, ...secondParts, ...numbers.map(({ el }) => el)];
-      for (const { style } of drawn) {
-        for (const property of ["scale", "rotate", "clip-path", "opacity", "color", "font-weight", "--dot-scale"]) {
-          style.removeProperty(property);
-        }
-      }
-      melds.forEach((meld) => meld.remove());
-      setMelt(0, fontSize);
-      root.classList.remove("drawing", "drawing-dial", "drawing-buttons");
-      // The rain comes into the hands now that all of them are in place.
-      run(
-        at(-3),
-        (ms) => { handAngles.open = ms / at(-3); },
-        () => {
-          handAngles.open = 1;
-          runWisp();
-        }
-      );
-    }
-
-    root.classList.remove("intro");
-    root.classList.add("drawing", "drawing-dial", "drawing-buttons");
-    run(INTRO_END, draw, finish);
-  }
-
-  // ----- Part two -----
+  // ----- The wisp -----
   // The edge of a number is moved by the font alone: it swells to a heavier weight
   // and thins out to a hairline. The number is cut into slices that do this one
   // after another, so the change runs through it like a wave.
-  const SLICES = 24;
-  let wisp = null; // the slices of the number it is at
+  let wisp = null; // the number it is at: { place, el, rest, stage }
 
-  function stopWisp() {
+  // `place` counts the numbers clockwise from 12. null takes the wisp away.
+  function moveWisp(place) {
+    if (wisp?.place === place) return;
+    if (wisp) {
+      wisp.stage.remove();
+      wisp.el.classList.remove("melding");
+      wisp = null;
+    }
+    if (place == null) return;
+    const el    = hourMarksContainer.querySelectorAll(".clock-number")[place];
+    const rest  = Number(getComputedStyle(el).fontWeight);
+    const stage = sliceNumber(el, place * 30);
+    el.classList.add("melding");
+    el.appendChild(stage);
+    wisp = { place, el, rest, stage };
+  }
+
+  // t runs from 0 to 1 for each number. The last slice starts at 38.2% of it.
+  function drawWisp(t) {
     if (!wisp) return;
-    wisp.parentElement.classList.remove("melding");
-    wisp.remove();
-    wisp = null;
+    [...wisp.stage.children].forEach((slice, i) => {
+      const delay = (PHI ** -2 * i) / (SLICES - 1);
+      setWeight(slice, wispWeight(wisp.rest, clamp01((t - delay) / PHI ** -1)));
+    });
+  }
+
+  // Heaviest at 23.6% of the time, thinnest at 61.8%, and back at rest at the end.
+  function wispWeight(rest, t) {
+    const smooth = (p) => p * p * (3 - 2 * p);
+    const heavy  = Math.min(rest * PHI, 900); // the font stops there
+    const thin   = rest * PHI ** -2;
+    const peak   = PHI ** -3;
+    const low    = PHI ** -1;
+    if (t < peak) return lerp(rest, heavy, smooth(t / peak));
+    if (t < low) return lerp(heavy, thin, smooth((t - peak) / (low - peak)));
+    return lerp(thin, rest, smooth((t - low) / (1 - low)));
   }
 
   // `angle` is the number's place on the dial, in degrees clockwise from 12.
@@ -219,67 +277,16 @@
     return stage;
   }
 
-  // Heaviest at 23.6% of the time, thinnest at 61.8%, and back at rest at the end.
-  function wispWeight(rest, t) {
-    const smooth = (p) => p * p * (3 - 2 * p);
-    const heavy  = Math.min(rest * PHI, 900); // the font stops there
-    const thin   = rest * PHI ** -2;
-    const peak   = PHI ** -3;
-    const low    = PHI ** -1;
-    if (t < peak) return lerp(rest, heavy, smooth(t / peak));
-    if (t < low) return lerp(heavy, thin, smooth((t - peak) / (low - peak)));
-    return lerp(thin, rest, smooth((t - low) / (1 - low)));
-  }
+  // ----- When it plays -----
 
-  async function runWisp() {
-    const numbers = [...hourMarksContainer.querySelectorAll(".clock-number")];
-    // They stand clockwise on the dial as 12, 11, 10; the wisp goes 12, 1, 2.
-    for (let i = 0; i < 12; i++) {
-      const place = (12 - i) % 12;
-      const el    = numbers[place];
-      const rest  = Number(getComputedStyle(el).fontWeight);
-      const stage = sliceNumber(el, place * 30);
-      el.classList.add("melding");
-      el.appendChild(stage);
-      wisp = stage;
-      const start = performance.now();
-
-      const slices = [...stage.children];
-      await new Promise((resolve) => {
-        const step = (now) => {
-          const time = (now - start) / WISP_TIME;
-          if (wisp !== stage || time >= 1) {
-            resolve();
-            return;
-          }
-          slices.forEach((slice, n) => {
-            const delay = (PHI ** -2 * n) / (SLICES - 1);
-            setWeight(slice, wispWeight(rest, clamp01((time - delay) / PHI ** -1)));
-          });
-          requestAnimationFrame(step);
-        };
-        requestAnimationFrame(step);
-      });
-      if (wisp !== stage) return; // the intro was started again
-      stopWisp();
-    }
-  }
-
-  // Later visits: the clock is there at once. The hour and minute hand start ahead
-  // by golden parts of a circle and, running counterclockwise, fall into place.
+  // Later visits: the clock is there at once. The hour and minute hand start behind
+  // the time by golden parts of a circle and, running counterclockwise, catch up.
   function swingHands() {
-    run(
-      at(-1),
-      (ms) => {
-        const ahead = 360 * (1 - during(ms, 0, at(-1)));
-        hourHand.style.rotate   = `${ahead * PHI ** -4}deg`; // 53
-        minuteHand.style.rotate = `${ahead * PHI ** -3}deg`; // 85
-      },
-      () => {
-        hourHand.style.removeProperty("rotate");
-        minuteHand.style.removeProperty("rotate");
-      }
-    );
+    play(SWING_TIME, (ms) => {
+      const behind = 360 * (1 - goldenEase(ms / SWING_TIME));
+      hourHand.style.rotate   = behind ? `${behind * PHI ** -4}deg` : ""; // from 53
+      minuteHand.style.rotate = behind ? `${behind * PHI ** -3}deg` : ""; // from 85
+    });
   }
 
   async function firstVisit() {
@@ -303,18 +310,15 @@
   function replayOnHold() {
     let timer = null;
     let touch = false;
-    const cancel = () => {
-      clearTimeout(timer);
-      timer = null;
-    };
+    const cancel = () => clearTimeout(timer);
     clockFace.addEventListener("pointerdown", (event) => {
       cancel();
       touch = event.pointerType === "touch";
       // Ctrl-click opens the menu on a Mac.
       if (event.button !== 0 || event.ctrlKey || !event.isPrimary) return;
       timer = setTimeout(() => {
-        timer = null;
-        const busy = frame != null || dateDisplay.classList.contains("melding");
+        // The date also melts at midnight.
+        const busy = root.classList.contains("drawing") || dateDisplay.classList.contains("melding");
         if (!busy && !wantsLessMotion()) playIntro();
       }, HOLD_TIME);
     });

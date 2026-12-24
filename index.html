@@ -21,8 +21,8 @@
       <pattern id="dottedGrid" width="30" height="30" patternUnits="userSpaceOnUse">
         <circle cx="2" cy="2" r="1" fill="rgba(0,0,0,0.15)" />
       </pattern>
-      <!-- Joins the edges of melting letters. script.js sets the amounts:
-           soften, then sharpen again around a new edge. -->
+      <!-- Joins the edges of melting letters. script.js makes a copy for each line
+           and sets the amounts: soften, then sharpen again around a new edge. -->
       <filter id="meld" x="-20%" y="-50%" width="140%" height="200%" color-interpolation-filters="sRGB">
         <feGaussianBlur stdDeviation="0" />
         <feColorMatrix type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0" />

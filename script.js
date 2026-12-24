@@ -310,7 +310,8 @@ const MELD_TIME     = 1000 * PHI;       // ms; each letter takes 1000 of them
 const MELD_WAVE     = PHI ** -2;        // 0.382, share of the time before the last letter starts
 const MELD_PEAK     = PHI ** -2;        // 0.382, a letter swells faster than it slims down
 const MELD_TURN     = [PHI ** -3, PHI ** -1]; // 0.236 to 0.618, old letter becomes new
-const MELD_WEIGHT   = 400 * PHI ** 1.5; // 823 at the top of the wave, from 400 at rest
+// How much heavier a letter gets at the top of the wave, by its weight at rest
+const MELD_SWELL    = { 400: PHI ** 1.5, 500: PHI }; // to 823 (date), 809 (city, name)
 const MELD_BLUR     = PHI ** -6;        // 0.056em
 const MELD_CONTRAST = PHI ** 6;         // 17.9, sharpens as much as the blur softens
 const MELD_EDGE     = PHI ** -2;        // 0.382, how solid a spot must be to count as letter
@@ -326,25 +327,24 @@ function setWeight({ style }, weight) {
 }
 
 let meldFrame = null;
+let dateMeld = null;
 
 function meldDate(oldText, newText) {
   cancelAnimationFrame(meldFrame);
-  dateDisplay.classList.remove("melding");
+  dateMeld?.remove();
   const from = measureDate(oldText);
   const to   = measureDate(newText); // leaves the new date in place
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
-  const meld     = createMeld(dateDisplay, to, from);
-  const fontSize = parseFloat(getComputedStyle(dateDisplay).fontSize);
+  dateMeld = createMeld(dateDisplay, to, from);
   let start = null;
 
   const draw = (now) => {
     start ??= now;
     const time = Math.min((now - start) / MELD_TIME, 1);
-    meld.draw(time);
-    setMelt(time, fontSize);
+    dateMeld.draw(time);
     if (time < 1) meldFrame = requestAnimationFrame(draw);
-    else meld.remove();
+    else dateMeld.remove();
   };
   meldFrame = requestAnimationFrame(draw);
 }
@@ -382,10 +382,19 @@ function measureLetters(line) {
 }
 
 // Lays the letters of a line on top of it, ready to melt. They come out of the
-// letters in `from`, or out of nothing in the intro.
+// letters in `from`, or out of nothing in the intro. Each line has a filter of its
+// own, so lines can melt at different times.
+let meldCount = 0;
+
 function createMeld(line, to, from) {
+  const template = document.getElementById("meld");
+  const filter   = template.cloneNode(true);
+  filter.id = `meld-${++meldCount}`;
+  template.after(filter);
+
   const stage = document.createElement("div");
   stage.className = "meld-letters";
+  stage.style.filter = `url(#${filter.id})`;
   stage.setAttribute("aria-hidden", "true");
   const addLetter = (char) => {
     const el = document.createElement("span");
@@ -413,11 +422,14 @@ function createMeld(line, to, from) {
   // Each letter follows sooner than the last: the gaps shrink by the ratio.
   const delays = letters.map((_, i) => 1 - PHI ** -i);
   const lastDelay = delays[delays.length - 1] || 1;
-  const weight = Number(getComputedStyle(line).fontWeight);
+  const weight   = Number(getComputedStyle(line).fontWeight);
+  const heaviest = weight * MELD_SWELL[weight];
+  const fontSize = parseFloat(getComputedStyle(line).fontSize);
 
   return {
     // time runs from 0 to 1
     draw(time) {
+      setMelt(filter, time, fontSize);
       letters.forEach(({ pair, x0, x1 }, i) => {
         const delay = (delays[i] / lastDelay) * MELD_WAVE;
         const t     = clamp01((time - delay) / (1 - MELD_WAVE));
@@ -427,12 +439,13 @@ function createMeld(line, to, from) {
         const mix   = turn * turn * (3 - 2 * turn);
         pair.forEach((el, isNew) => {
           el.style.left       = `${x0 + (x1 - x0) * mix}em`;
-          setWeight(el, weight + (MELD_WEIGHT - weight) * swell);
+          setWeight(el, weight + (heaviest - weight) * swell);
           el.style.opacity    = isNew ? mix : 1 - mix;
         });
       });
     },
     remove() {
+      filter.remove();
       stage.remove();
       line.classList.remove("melding");
     },
@@ -441,11 +454,11 @@ function createMeld(line, to, from) {
 
 // Joins the edges of melting letters: blur, then raise the contrast of the alpha
 // so they are sharp again. At time 0 and 1 it leaves the letters as they are.
-function setMelt(time, fontSize) {
+function setMelt(filter, time, fontSize) {
   const melt     = Math.min(PHI * Math.sin(Math.PI * time), 1);
   const contrast = 1 + (MELD_CONTRAST - 1) * melt;
   const middle   = 0.5 + (MELD_EDGE - 0.5) * melt;
-  const [blur, edge] = document.getElementById("meld").children;
+  const [blur, edge] = filter.children;
   blur.setAttribute("stdDeviation", MELD_BLUR * fontSize * melt);
   edge.setAttribute(
     "values",
