@@ -7,7 +7,6 @@ const PHI = (1 + Math.sqrt(5)) / 2; // the golden ratio, 1.618
 
 // If you later want to switch modes dynamically, change this back to `let`.
 const secondsMode = "highFreq"; // "smooth" | "tick1" | "tick2" | "highFreq"
-window.DackdelSound?.setMode(secondsMode);
 
 // For shader.js, which lets the rain show through the hands: their angles in
 // degrees, and how open they are to it (0 while intro.js draws the clock).
