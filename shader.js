@@ -3,11 +3,14 @@
 //  WebGL2 port of the Shadertoy falling-rain simulation. Needs no extensions.
 //
 //  Every pixel is a cell holding at most one particle. A particle has an
-//  intensity R, a direction GB and leaves a trail A. One frame is:
+//  intensity R, a direction GB and leaves a trail A. The rain takes 120 steps a
+//  second on any screen of 60 Hz or more. One step is:
 //    1. "move" draw:   every cell except those a particle is entering
 //    2. "arrive" draw: only the cells a particle is entering (depth-tested, so
 //                      the costly wind noise runs there and nowhere else)
-//    3. display pass:  colorizes the result to the screen
+//    3. "blend" draw:  colorizes the result and mixes it into the picture, so a
+//                      pixel fades when a particle leaves it instead of blinking
+//  The display pass then puts the picture on the screen, once per frame.
 //
 //  The canvas lies on top of the clock. On the dial it only draws inside the
 //  hour hand and the minute hand, so the rain shows through them.
@@ -322,10 +325,44 @@ void main()
     outHash = floatBitsToUint(v);
 }`;
 
-  const DISPLAY_SRC = `${HEAD_SRC}
+  const BLEND_SRC = `${HEAD_SRC}
 uniform usampler2D uParticles;
 uniform vec2 iResolution;
 uniform float iTime;
+uniform uint uStep;
+
+out vec4 fragColor;
+
+const float SHARE = 0.236; // of the newest step in the picture
+const float BLINKS = 4e-6; // chance per step that a particle flashes at full strength
+
+// Random number from 0 to 1. Whole-number math, fine enough for very small odds.
+float random(uvec3 v)
+{
+    v = v*1664525u+1013904223u;
+    v.x += v.y*v.z; v.y += v.z*v.x; v.z += v.x*v.y;
+    v ^= v>>16u;
+    v.x += v.y*v.z;
+    return float(v.x)/4294967295.0;
+}
+
+void main()
+{
+    ivec2 P = ivec2(gl_FragCoord.xy);
+    vec2 uv = gl_FragCoord.xy/iResolution;
+
+    // r = intensity, a = trail
+    vec4 buf = uintBitsToFloat(texelFetch(uParticles, P, 0).xy&0x3fffffffu).xxxy;
+
+    vec3 col = (0.8 + (0.2*buf.r+0.1)*cos(buf.a*8.0+iTime+uv.xyx+vec3(0.2,3.2,4)))*((0.2*buf.a)+(1.2*buf.r)); // no rain, no light: pure black
+
+    bool blink = buf.r > 0.0 && random(uvec3(P, uStep)) < BLINKS;
+    fragColor = vec4(col, blink ? 1.0 : SHARE);
+}`;
+
+  const DISPLAY_SRC = `${HEAD_SRC}
+uniform sampler2D uPicture;
+uniform vec2 iResolution;
 uniform vec2 uPage;         // size of the canvas on the page, in CSS pixels
 uniform vec3 uDial;         // center and radius on the page
 uniform vec2 uHands[3];     // directions of the hour, minute and second hand
@@ -398,10 +435,7 @@ void main()
     float shown = max(outside, window);
     if (shown == 0.0) { fragColor = vec4(0.0); return; }
 
-    // r = intensity, a = trail
-    vec4 buf = uintBitsToFloat(texture(uParticles, uv).xy&0x3fffffffu).xxxy;
-
-    vec3 col = (0.8 + (0.2*buf.r+0.1)*cos(buf.a*8.0+iTime+uv.xyx+vec3(0.2,3.2,4)))*((0.2*buf.a)+(1.2*buf.r)); // no rain, no light: pure black
+    vec3 col = texture(uPicture, uv).rgb;
 
     if (window > 0.0)
     {
@@ -413,11 +447,13 @@ void main()
     fragColor = vec4(col, max(col.r, max(col.g, col.b)))*shown;
 }`;
 
+  const STEPS_PER_SECOND = 120;
+
   // ----- GL state -----
   let canvas = null;
   let gl = null;
   let programs = null;
-  let targets = null; // { w, h, states: [{ particles, direction, fbo } x2], depth }
+  let targets = null; // { w, h, states: [{ particles, direction, fbo } x2], depth, picture: { tex, fbo } }
   let hashTables = [null, null, null, null]; // { tex, fbo, size, base }
   let clockFace = null;
   let maxTableSize = 0;
@@ -425,6 +461,7 @@ void main()
   let frame = 0;
   let startTime = 0;
   let lastTime = 0;
+  let stepsOwed = 0; // the fraction of a step left over from the last frame
   let rafId = null;
   let initialized = false;
   let failed = false;
@@ -468,6 +505,7 @@ void main()
       move: buildProgram(vertSrc("-1.0"), MOVE_SRC), // nearer than arrive
       arrive: buildProgram(vertSrc("0.0"), arriveSrc(tableWorley)),
       hash: buildProgram(vertSrc("0.0"), HASH_SRC),
+      blend: buildProgram(vertSrc("0.0"), BLEND_SRC),
       display: buildProgram(vertSrc("0.0"), DISPLAY_SRC),
     };
     return Object.values(programs).every(Boolean);
@@ -517,6 +555,8 @@ void main()
       gl.deleteFramebuffer(s.fbo);
     });
     gl.deleteRenderbuffer(targets.depth);
+    gl.deleteTexture(targets.picture.tex);
+    gl.deleteFramebuffer(targets.picture.fbo);
     targets = null;
   }
 
@@ -526,7 +566,9 @@ void main()
     const depth = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
     gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
-    targets = { w, h, states: [], depth };
+    // 10 bits per color: with 8, faded trails would stop just short of black.
+    const tex = createTexture(w, h, gl.RGB10_A2);
+    targets = { w, h, states: [], depth, picture: { tex, fbo: createFramebuffer(tex) } };
 
     for (let i = 0; i < 2; i++) {
       const particles = createTexture(w, h, gl.RG32UI);
@@ -641,7 +683,7 @@ void main()
 
   function sizeCanvas() {
     // Run sim + display at CSS pixel resolution (dpr 1): particles move one
-    // texel per frame, so this keeps rain speed consistent and cost down.
+    // texel per step, so this keeps rain speed consistent and cost down.
     canvas.width = Math.max(1, window.innerWidth);
     canvas.height = Math.max(1, window.innerHeight);
   }
@@ -724,11 +766,27 @@ void main()
     rafId = requestAnimationFrame(render);
 
     const now = nowMs * 0.001;
+    let passed = (now - lastTime) * STEPS_PER_SECOND;
+    // Timers are a little off. Without this, 120 Hz screens can fall into taking
+    // no step in one frame and two in the next.
+    if (Math.abs(passed - Math.round(passed)) < 0.15) passed = Math.round(passed);
+    const due = passed + stepsOwed;
+    // At most two, so a slow device gets slower rain and not more work per frame.
+    const steps = Math.min(Math.round(due), 2);
+    if (steps < 1) return; // a fast screen: the last picture stays
+    stepsOwed = Math.min(due - steps, 0.5);
     // Clamp dt so tab switches don't blow up the gravity mix.
-    const dt = Math.min(Math.max(now - lastTime, 0.001), 0.05);
+    const dt = Math.min(Math.max((now - lastTime) / steps, 0.001), 0.05);
     lastTime = now;
-    const t = now - startTime;
-    const { w, h, states } = targets;
+    for (let i = steps - 1; i >= 0; i--) {
+      if (!step(now - startTime - i * dt, dt)) return stop();
+    }
+    display();
+  }
+
+  // Moves the rain on to time t and mixes it into the picture.
+  function step(t, dt) {
+    const { w, h, states, picture } = targets;
     const src = states[readIdx];
     const dst = states[1 - readIdx];
 
@@ -736,7 +794,7 @@ void main()
     if (!useTables && !programs.arriveDirect) {
       // Rarely needed, so compiled on first use to keep the first click quick.
       programs.arriveDirect = buildProgram(vertSrc("0.0"), arriveSrc(directWorley));
-      if (!programs.arriveDirect) return stop();
+      if (!programs.arriveDirect) return false;
     }
 
     // Simulation pass: read previous frame, write the other buffer.
@@ -771,17 +829,19 @@ void main()
     gl.disable(gl.DEPTH_TEST);
     gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
 
-    // Display pass: colorize the freshly written buffer to the screen.
-    const { prog, uniforms } = programs.display;
+    // Blend pass: colorize the freshly written buffer into the picture.
+    const { prog, uniforms } = programs.blend;
     gl.useProgram(prog);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, w, h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, picture.fbo);
     bindTexture(0, dst.particles);
     gl.uniform1i(uniforms.uParticles, 0);
     gl.uniform2f(uniforms.iResolution, w, h);
     gl.uniform1f(uniforms.iTime, t);
-    useDial(uniforms);
+    gl.uniform1ui(uniforms.uStep, frame);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.BLEND);
 
     // Dim the hands (style.css) as the rain falls past them. New
     // rain always starts at frame 0, so after a resize they start out white too.
@@ -792,6 +852,20 @@ void main()
 
     readIdx = 1 - readIdx;
     frame++;
+    return true;
+  }
+
+  function display() {
+    const { w, h, picture } = targets;
+    const { prog, uniforms } = programs.display;
+    gl.useProgram(prog);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, w, h);
+    bindTexture(0, picture.tex);
+    gl.uniform1i(uniforms.uPicture, 0);
+    gl.uniform2f(uniforms.iResolution, w, h);
+    useDial(uniforms);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   function start() {
